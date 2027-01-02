@@ -3,20 +3,33 @@
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::path::PathBuf;
+use std::sync::Arc;
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::{canonical_combining_class, compose};
 use ys_core::ToolResult;
 use ys_tool::{Tool, ToolContext, ToolError, ToolSpec};
 
+use crate::fsop::{FsRunner, InProcessFsRunner};
 use crate::workspace_path::{absolute_notice, attach_notice};
 
 pub struct EditTool {
     workspace: PathBuf,
+    /// 文件操作执行者（默认进程内直通；装配处注入沙箱版）。
+    fs: Arc<dyn FsRunner>,
 }
 
 impl EditTool {
     pub fn new(workspace: PathBuf) -> Self {
-        Self { workspace }
+        Self {
+            workspace,
+            fs: Arc::new(InProcessFsRunner),
+        }
+    }
+
+    /// 注入执行者 —— 沙箱可用时读写文件走子进程，由内核裁决权限。
+    pub fn with_fs_runner(mut self, fs: Arc<dyn FsRunner>) -> Self {
+        self.fs = fs;
+        self
     }
 }
 
@@ -874,20 +887,20 @@ impl Tool for EditTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec::new(
             "edit",
-            "通过精确文本替换来编辑文件。一次调用可以做多处替换。",
+            "通过精确文本替换修改文件。一次调用可以做多处替换。",
             json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "要编辑的文件路径。相对路径相对 workspace 根解析；只有文件在 workspace 外时才用绝对路径。" },
+                    "path": { "type": "string", "description": "要编辑的文件路径。相对路径相对 workspace 根解析。只有文件在 workspace 外时才用绝对路径。" },
                     "edits": {
-                        "description": "一处或多处定向替换。每个 edits[].oldText 都在原文件上匹配（不是增量），且必须匹配唯一、不重叠的区域。把临近的改动合并成一次 edit，而不是发出重叠或嵌套的条目。",
+                        "description": "一处或多处定向替换。每个 edits[].oldText 在原文件上匹配（不是增量）。它必须匹配唯一、不重叠的区域。把临近的改动合并成一次 edit。不要发重叠或嵌套的条目。",
                         "oneOf": [
                             {
                                 "type": "array",
                                 "items": {
                                     "type": "object",
                                     "properties": {
-                                        "oldText": { "type": "string", "description": "恰好一处定向替换的原文；必须在原文件中唯一。" },
+                                        "oldText": { "type": "string", "description": "恰好一处定向替换的原文。必须在原文件中唯一。" },
                                         "newText": { "type": "string", "description": "这处定向替换的替换文本（\"\" 表示删除匹配到的文本）。" }
                                     },
                                     "required": ["oldText", "newText"]
@@ -911,14 +924,24 @@ impl Tool for EditTool {
         )
     }
 
-    async fn call(&self, input: Value, _ctx: ToolContext<'_>) -> Result<ToolResult, ToolError> {
+    async fn call(&self, input: Value, ctx: ToolContext<'_>) -> Result<ToolResult, ToolError> {
         let path = resolve_path(&input, "path")?;
         let path_notice = absolute_notice("edit", &path, &self.workspace);
         let edits = parse_edits(&input)?;
 
         let abs_path = self.workspace.join(&path);
-        let raw_content = tokio::fs::read_to_string(&abs_path)
+        let raw_content = self
+            .fs
+            .read(&abs_path, ctx.boundary)
             .await
+            .map_err(|e| match e {
+                crate::fsop::FsError::Denied(msg) => ToolError::PermissionDenied(msg),
+                crate::fsop::FsError::Aborted => ToolError::Execution("被用户中止".into()),
+                crate::fsop::FsError::NotFound(msg) | crate::fsop::FsError::Other(msg) => {
+                    ToolError::Execution(format!("读取 {path} 失败：{msg}"))
+                }
+            })?;
+        let raw_content = String::from_utf8(raw_content)
             .map_err(|e| ToolError::Execution(format!("读取 {path} 失败：{e}")))?;
 
         let (had_bom, content) = split_bom(&raw_content);
@@ -938,9 +961,16 @@ impl Tool for EditTool {
             return Err(no_change_error(&path, edits.len()));
         }
 
-        tokio::fs::write(&abs_path, final_content.as_bytes())
+        self.fs
+            .write(&abs_path, final_content.as_bytes(), ctx.boundary)
             .await
-            .map_err(|e| ToolError::Execution(format!("写入 {path} 失败：{e}")))?;
+            .map_err(|e| match e {
+                crate::fsop::FsError::Denied(msg) => ToolError::PermissionDenied(msg),
+                crate::fsop::FsError::Aborted => ToolError::Execution("被用户中止".into()),
+                crate::fsop::FsError::NotFound(msg) | crate::fsop::FsError::Other(msg) => {
+                    ToolError::Execution(format!("写入 {path} 失败：{msg}"))
+                }
+            })?;
 
         // 归一化命中与被吞的行尾空白必须在结果里说明，否则模型会基于「精确命中」的错误假设继续改文件。
         let total = edits.len();

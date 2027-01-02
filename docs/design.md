@@ -1,8 +1,18 @@
-# Rust 组件化 Agent 设计
+---
+doc: design
+scope: 抽象契约与当前主要现实设计：接口、不变量、边界条件、必须满足什么；§14 是已成体系的功能面
+excludes: 只读一个文件就看得出的字段与方法、阈值与常量、某个需求的落点与文件名、决策的为什么（ADR）
+updated-by: 每上一个功能都要改；改不动说明它已经不承重了
+---
+# YuShan 设计规范
 
 > 一个用于组装 Agent 的轻量 Rust Runtime，而不是一个自带所有功能的完整 Agent 产品。
 
-本文说明一个轻量、可组合、可静态编译，也可通过动态插件扩展的 Rust Agent 组件设计。项目负责模型调用、消息状态、工具调用循环和事件流，并把安全能力作为可选组件内置（OS 级沙箱、审批、权限门），可按本地个人使用场景与企业协作场景组合。**OS 层的强制点（内核沙箱规则、工具调用前的审批门）由本仓实现**；策略来源、多租户安全与业务级隔离由上层项目负责。
+**定位**：本文写**抽象契约与当前主要现实设计** —— 接口、不变量、边界条件、必须满足什么。
+它由下层的 `docs/adr/`（决策）上卷而来，
+结构骨架见 `docs/architecture.md`，不可让的边界见 `docs/principles.md`。
+
+项目负责模型调用、消息状态、工具调用循环和事件流，并把安全能力作为可选组件内置（OS 级沙箱、审批、权限门），可按本地个人使用场景与企业协作场景组合。**OS 层的强制点（内核沙箱规则、工具调用前的审批门）由本仓实现**；策略来源、多租户安全与业务级隔离由上层项目负责。
 
 ## 1. 最小闭环
 
@@ -26,28 +36,11 @@ flowchart LR
 | Session 持久化接口 | 策略来源（谁能做什么） |
 | 可选 OS 级沙箱（`ys-seabox`） |  |
 
-## 2. 核心原则
+## 2. 设计原则
 
-### 最高原则：权限配置启动期定死、运行期不可变、不可绕过
-
-**本节的权威来源是 [`docs/principles.md`](../principles.md) 的 P1** —— 那里有完整表述与编号。
-这一条**优先于本文与仓库里的其他任何设计**：与它冲突的设计都是错的，无论多方便或存在了多久。
-
-**权限配置**（可写目录根 / 读边界 / 网络 / 凭据拒绝清单）是一组**启动时确定、运行后不可变**的配置；
-**workspace** 是这份权限配置 + 当前工作目录 + 其余会话归属的集合，其中只有工作目录可调。
-术语见 `docs/CONTEXT.md`。
-
-**发现绕过即为必须修复的安全问题**，不得降级为“已知缺口 / 后续优化”挂待办。
-现存的冲突设计（`/cd` 重建 `Exec`、`worktree` 入参重算写根、`git_dirs_outside` 从 workspace
-内容派生写根）照这条处理：要么改到不冲突，要么被否。
-
-### 核心最小化
-
-默认只提供完成一次 Agent Turn 所需的能力：模型、工具、内存上下文、基本 Loop 和事件出口。文件系统、Shell、数据库、TUI、MCP、记忆和子 Agent 都是可选组件。
-
-### 静态组合优先
-
-普通应用优先通过 Cargo crate 和 feature 组合能力，只编译实际使用的组件。
+**这一节的权威来源是 [`docs/principles.md`](principles.md)**：P1 权限、P2 组件化、P3 省资源。
+本文不重复表述，只留下面三条**不在 P1–P3 里、但约束具体设计形状**的原则，
+它们的展开在 `docs/architecture.md`（结构）与本文（契约）。
 
 ### 执行与状态分离
 
@@ -56,53 +49,17 @@ flowchart LR
 ### 事件是一等接口
 
 模型增量、工具调用、工具结果、错误和运行完成都通过事件流暴露；事件可以同时用于 UI、日志、持久化、测试和回放。
+**事件只观察，不能改变执行路径**；要控制流程就把机制做进工具、Loop 或 Compaction（§6）。
 
 ### Loop 可以替换
 
-基础版本提供 `BasicLoop`，后续可增加流式、工作流、规划或回放 Loop，而不修改 Model、Tool 和 Session 接口。
-
-### 安全能力作为可选组件
-
-本项目内置可选的安全组件：`ys-seabox` 提供 OS 级命令沙箱（feature 隔离，可关闭），`ys-tool::ApprovalHandler` 提供审批链，权限门由组合层按场景装配。**OS 层的强制点由本仓负责**：内核沙箱规则与工具调用前的审批门都在本仓实现，且必须不可绕过。策略来源（对谁、对什么、到什么程度）不内置，由上层项目经上述组件组合表达。组件遵循「核心最小化 / 静态组合优先」，默认档位面向本地个人使用。多租户与业务级隔离仍由上层项目负责；动态插件不承担安全边界。
-
-**权限配置在启动期一次定死，运行期不可变，也不可绕过。** 由它推出的三个推论（均为硬约束）：
-
-1. **两个概念不混**：**权限配置**（读写根 / 网络 / 凭据拒绝清单）与**工作目录**分开；**workspace** 是二者加其它会话归属（记忆作用域、工具表等）的集合。
-2. **改工作目录不改权限**：`/cd`、`bash` 的 `worktree` 入参只是换工具执行的位置，**不得**重算或替换权限配置——启动时没列入权限配置的目录，换了工作目录仍不可写。
-3. **运行期不得重算权限配置**：权限值只能来自上层/启动期的输入（配置、启动参数），不得从沙箱可写区里的内容推出（workspace 内的 `.git` 指针、符号链接、模型写的配置文件）—— 那等于让被沙箱限制的一方自己定权限。
-
-**发现绕过即为必须修复的安全问题**，不得降级为“已知缺口 / 后续优化”挂待办。只有人显式改配置并重启
-（或 `/sandbox` 那类人敲的命令）才能改权限配置。本条是「最高原则」（见上方开头）在这个组件上的展开。
+基础版本提供 `BasicLoop`。`AgentLoop` 是接口，换实现（流式、规划、回放）不修改
+`Model`、`Tool`、`Session` 接口。
 
 ## 3. 整体架构
 
-```mermaid
-flowchart TB
-    APP[应用层Coding Agent / Web / 自定义应用]
-    RT[ys-runtimeAgentBuilder / Agent / RuntimeContext]
-    LOOP[ys-loopBasicLoop / StreamingLoop / WorkflowLoop]
-    COMP[组件接口Model / Tool / Session / EventSink]
-    CORE[ys-coreMessage / ToolCall / Event / Error]
-    APP --> RT
-    RT --> LOOP
-    RT --> COMP
-    LOOP --> CORE
-    COMP --> CORE
-```
-
-依赖方向保持单向：
-
-```text
-ys-core
-  ↑
-ys-model / ys-tool / ys-session / ys-event
-  ↑
-ys-loop / ys-runtime
-  ↑
-Coding Agent / UI / 适配器 / 插件
-```
-
-`ys-core` 不依赖 Tokio、HTTP Client、数据库、TUI 或具体模型 SDK。
+分层图、依赖方向、未采取 tokio 边界的图都在 `docs/architecture.md` §1（唯一真值，不在此重画）。
+本仓只有一条硬约束：**依赖只能向下，不能向上**（`docs/principles.md` P2 推论 1）。
 
 ## 4. 运行时组件关系
 
@@ -114,7 +71,7 @@ sequenceDiagram
     participant Model as Model
     participant Tools as Tool Registry
     participant Events as Event Sink
-    App->>Agent: run(input)
+    App->>Agent: run_turn(input, AgentPorts)
     Agent->>Session: 追加用户消息
     Agent->>Events: UserMessage
     Agent->>Model: complete(request)
@@ -127,110 +84,52 @@ sequenceDiagram
     Agent-->>App: RunResult
 ```
 
+**端口而非字段**：`Agent` 不持有会话、事件出口、模型（三者归接线器），每次 run 经
+`AgentPorts<'a>` 借入（`model` / `session` / `events` / `boundary` / `subagent`）——
+**`Agent` 因此是无状态执行器**，`/new`、`/model` 这类命令只改接线器，agent 全程不知情（ADR-0010）。
+结构形态见 `docs/architecture.md` §1.2。
+
 ### `ys-core`
 
-定义所有组件共享的稳定数据：
-
-```rust
-pub struct Message {
-    pub role: Role,
-    pub content: Vec<ContentBlock>,
-}
-
-pub enum ContentBlock {
-    Text(String),
-    ToolCall(ToolCall),
-    ToolResult(ToolResult),
-}
-
-pub struct ToolCall {
-    pub id: ToolCallId,
-    pub name: String,
-    pub arguments: serde_json::Value,
-}
-```
-
-核心类型还包括 `ModelRequest`、`ModelResponse`、`Usage`、`AgentEvent`、`AgentError`、`SessionError` 和各类 ID。
+定义所有组件共享的稳定数据：消息、内容块、请求与响应、用量、事件、各类错误与 ID。
+**`#[non_exhaustive]`** 的枚举新增变体不算破坏性改动，消费者必须带通配臂 —— 内容块是仓里
+最容易长新变体的类型，加一个块类型不该逼所有消费者立刻跟。
 
 ### `ys-model`
 
-模型只负责把请求转换成模型响应，并可输出增量事件：
+模型只负责把请求转换成模型响应，并可输出增量事件。
 
-```rust
-#[async_trait]
-pub trait Model: Send + Sync {
-    fn model_id(&self) -> &str;
+`ModelEventSink` 是模型侧窄事件口（只承载模型事件：`TextDelta` / `ThinkingDelta`），与 run 级 `EventSink` 分离，为动态插件保持模型适配器的最小 ABI 面（ADR-0004）。**`ModelEventSink` 必须保持同步 `fn`**（P2 推论 3）。
 
-    async fn complete(
-        &self,
-        request: ModelRequest,
-        sink: &mut dyn ModelEventSink,
-    ) -> Result<ModelResponse, ModelError>;
-}
-```
-
-`ModelEventSink` 是模型侧窄事件口（只承载模型事件），与 run 级 `EventSink` 分离，为动态插件保持模型适配器的最小 ABI 面（ADR-0004）。适配器单独实现，例如 `ys-model-openai-compat`、`ys-model-deepseek` 和 `ys-model-ollama`。
+适配器只有一个：`adapters/model-openai-compatible`（覆盖 OpenAI 兼容方言与目录）。
 
 ### `ys-tool`
 
-工具只描述自身并执行输入：
+工具只描述自身并执行输入。`ToolRegistry` **只负责按名称查找工具**；权限判定归组合层在调用前执行（见 `docs/architecture.md` §2.2）。
 
-```rust
-#[async_trait]
-pub trait Tool: Send + Sync {
-    fn spec(&self) -> ToolSpec;
+工具的超时与并发安全**不进 `ToolSpec`**：前者是每工具的执行约束，后者只影响调度，
+两者都不该出现在发给模型的工具表里（工具表每轮整块重发，多一个字段就是每轮多付一次）。
 
-    async fn call(
-        &self,
-        input: serde_json::Value,
-        ctx: ToolContext<'_>,
-    ) -> Result<ToolResult, ToolError>;
-}
-```
-
-`ToolSpec` 至少包含 `name`、`description` 和 `input_schema`。`ToolRegistry` 只负责按名称查找工具；权限判定由组合层在调用前执行（见「安全能力作为可选组件」）。`ToolContext` 至少携带取消句柄，工具可自愿检查，Loop 不会强制中断执行中的工具。
+取消**不强制中断执行中的工具** —— `ToolContext` 里的取消探针由工具自愿检查，
+Loop 只在轮边界读它。强制杀会留下半完成的副作用。
 
 ### `ys-session` 与 `ys-event`
 
-```rust
-pub trait Session {
-    fn messages(&self) -> &[Message];
+会话的读取面必须给出**共享快照**，覆写实现应当 O(1) —— 每回合都深拷整段历史，
+长会话就是每轮一次全量拷贝。**写入面是消息日志，没有就地修改**：`replace_all` 是压缩的落点，
+`clear` 对应 `/new`。
+**`Session` 实现**：`MemorySession`（内存，测试用）与 `JsonlSession`（JSONL 落盘，生产路径）。
+**`EventSink` 实现**：`NoopEventSink`（静默）、`CollectingSink` / `FailingSink`（测试替身）、
+`ChannelSink`（有界信道，见 `docs/architecture.md` §4.2）。
 
-    async fn append(&mut self, message: Message) -> Result<(), SessionError>;
-}
-
-pub trait EventSink: Send {
-    fn emit(&mut self, event: AgentEvent) -> Result<(), EventError>;
-}
-```
-
-首批 Session 实现为 `MemorySession`、`JsonlSessionStore` 和可选的 `SqliteSessionStore`。默认 EventSink 为 `NoopEventSink`。
-
-`EventSink` 是异步推式出口：emit 失败即终止 run，信道满时等待以背压反作用于上游；每个 run 恰好一个终局事件（RunFinished / RunFailed），信道为有界、容量可配，传递 `Envelope { source, turn, event }`（ADR-0009 修订 ADR-0004 的同步定义）。
+**`EventSink` 契约**（ADR-0009 修订 ADR-0004 的同步定义）：两个方法的处置不同 ——
+`try_emit` 是**同步快路径**，`Err(event)` **仅表示「消费者已消失」**（信道满时实现必须内部缓冲）；
+`emit` 是**异步慢路径**（背压点）。**每个 run 恰好一个终局事件**（`RunFinished` / `RunFailed`）；
+信道有界、容量可配，传递 `Envelope { source, turn, event }`。
 
 ## 5. Agent Loop
 
 `AgentLoop` 是可替换的执行策略：
-
-```rust
-#[async_trait]
-pub trait AgentLoop: Send + Sync {
-    async fn run_turn(
-        &self,
-        input: AgentInput,
-        ctx: &mut RuntimeContext<'_>,
-    ) -> Result<RunResult, LoopError>;
-}
-```
-
-`BasicLoop` 的行为是：
-
-```text
-接收输入 → 写入 Session → 调用 Model → 输出事件
-  → 无 Tool Call：完成本轮
-  → 有 Tool Call：查找并执行 Tool
-  → 写入 Tool Result → 回到 Model
-```
 
 ### 失败与终止语义
 
@@ -243,180 +142,99 @@ ToolError（工具无法产出可回喂的结果）   → 终止回合，返回 
 模型本轮无可见产出（无正文、无工具调用）→ 先催促重发一次（消耗一轮）；仍空 ⇒ StopReason = NoOutput
 本回合工具结果累积超预算                → 降级更早结果（头部 + 续读指针），不改变终止原因
 取消（步骤边界检查）                    → 正常结束，StopReason = Cancelled
-EventSink 发送失败                      → 终止回合（观察者不阻断属于后续 Hook 阶段的语义）
+EventSink 发送失败                      → 终止回合（观察者消失不是取消，见 §11.3）
 ```
 
 `RunResult` 携带终止原因、累计 `Usage`、轮数和最终消息（仅 Completed 时为 Some）；错误路径经 `Err(LoopError)` 返回，不产生 `RunResult`。错误回喂与协作式取消的决策记录见 ADR-0001 与 ADR-0002，终局事件不变式见 ADR-0004。
 
-「空响应重试一次」由 `RunLimits::retry_empty_response`（默认 `true`）闸门控制，只对**未被内容过滤**的空回复生效 —— 截断已在 8b 分流、`ContentFilter` 重发同样会被过滤，两者不催；**未识别的 `finish_reason`（`Other`）仍催**（provider 省略该字段很常见，归一化为 `Other("")`，不催就等于静默停摆）；重试消耗一个轮，受 `max_rounds` 与轮边界 abort 约束，仍空才判 `NoOutput`。「回合级工具输出总量闸门」由 `RunLimits::max_turn_tool_result_tokens`（库默认 `0` = 关闭；app 侧取 `context_window / 4`）闸门控制，算法在 `crates/ys-loop/src/turn_budget.rs`。
+「空响应重试一次」由 `RunLimits::retry_empty_response`（默认 `true`）闸门控制，只对**未被内容过滤**的空回复生效 —— 截断已在 8b 分流、`ContentFilter` 重发同样会被过滤，两者不催；**未识别的 `finish_reason`（`Other`）仍催**（provider 省略该字段很常见，归一化为 `Other("")`，不催就等于静默停摆）；重试消耗一个轮，受 `max_rounds` 与轮边界 abort 约束，仍空才判 `NoOutput`。**这一次催促的请求关掉思考**（`ThinkingOverride::off()`）：推理模型把输出预算全花在思考上时，同一份请求重发只会再空一次。「回合级工具输出总量闸门」由 `RunLimits::max_turn_tool_result_tokens`（库默认 `0` = 关闭；app 侧取 `context_window / 4`）闸门控制，算法在 `crates/ys-loop/src/turn_budget.rs`。
 
-注：「HTTP 200 但响应 `Content-Type` 非 SSE」（网关页 / JSON 错误体）在适配器侧即报 `Provider` 错（Fatal、不重试），不再落成 `NoOutput`；指针见 `docs/design-final/non-sse-response-error.md`。
+注：「HTTP 200 但响应 `Content-Type` 非 SSE」（网关页 / JSON 错误体）在适配器侧即报 `Provider` 错（Fatal、不重试），不再落成 `NoOutput`。
 
 「截断续写一次」（ADR-0035）：纯文本被截断（`finish_reason = length` 且无工具调用）时，回喂 `TRUNCATED_CONTINUE_PROMPT`、`continue` 让模型接着做完；**只续一次**（循环内一次性标志，非计数器），第二次截断才以 `StopReason::Truncated` 收场。带工具调用的截断仍整批作废 + 错误结果回喂 + 继续（ADR-0020 决策 3），**不**受此上限约束。诚实性不靠「立刻停」保证，而由「绝不因截断判 `Completed`」保证。
 
-## 6. Runtime Hook
+## 6. 流程扩展：Event / Tool / 追问
 
-插件除了注册 Model、Tool 和 Loop，也可以订阅 Runtime 提供的 Hook。Hook 用于参与生命周期；Event 只用于观察已经发生的事情。
+**本项目有意不建通用 Hook 系统**（ADR-0014）。四者边界：
 
-```mermaid
-flowchart LR
-    R[Runtime] --> H[Hook Dispatcher]
-    H --> O[Observer Hook只观察]
-    H --> X[Transform Hook修改输入或结果]
-    H --> C[Control Hook继续 / 跳过 / 重试 / 停止]
-    R --> E[Event Dispatcher]
-    E --> L[日志 / UI / Replay]
-```
+**Event** 说发生了什么（只观察）。**Hook** 说下一步怎么处理（可改可控制；有意推迟，
+当前无消费者）。**Component** 提供能力（模型 / 工具 / 会话 / 事件出口）。
+**Loop** 按规则推进。
 
-### Hook 点
+**硬边界**：只有「不能改那个工具、却又要加工它的结果」时 Hook 才不可替代；
+工具在你自己手里 ⇒ 在工具内部做，别建 hook。新需求先按 `docs/extension-points.md`
+的判断链分桶（Event 消费者 / Tool / Follow-up / Compaction / Hook），**七个用例零个需要 Hook**。
 
-```text
-before_model_request
-after_model_response
-before_tool_call
-after_tool_result
-before_session_append
-turn_finished
-run_finished
-run_failed
-```
+**当前实际存在的扩展点**：
 
-| Hook 类型 | 能力  | 典型用途 |
-| --- | --- | --- |
-| Observer | 只观察，不改变流程 | 日志、统计、UI 推送 |
-| Transform | 返回修改后的数据 | 注入上下文、追加提示、结果整理 |
-| Control | 决定下一步行为 | 重试、短路、去重、提前结束 |
+| 扩展点 | 在哪 | 形态 |
+|---|---|---|
+| **Event 消费者** | `EventSink`（`ys-event`） | 观察、副作用；不改流程 |
+| **Tool** | `ToolRegistry`（`ys-tool`） | 由模型决定何时调 |
+| **Compaction（回合内）** | `BasicLoop` 的轮边界家务 | 缩上下文，不增回合数 |
+| **Follow-up（回合之间）** | `app_loop`（`turn_advance`） | 系统再起一轮 |
 
-Hook 不直接持有可变的 `Agent`，而是通过明确的输入、输出和决策参与流程：
-
-```rust
-pub enum HookDecision {
-    Continue,
-    Skip,
-    Retry,
-    Stop(RunResult),
-}
-
-#[async_trait]
-pub trait RuntimeHook: Send + Sync {
-    async fn before_model_request(
-        &self,
-        request: ModelRequest,
-        ctx: &mut HookContext<'_>,
-    ) -> Result<ModelRequest, HookError>;
-}
-```
-
-多个 Hook 按优先级升序执行；优先级相同时按注册顺序执行。Observer Hook 出错时记录并继续，Transform Hook 出错时终止当前阶段，Control Hook 的结果由 Runtime 执行。
-
-Hook 和 Event 的边界是：
-
-```text
-Event：发生了什么
-Hook：下一步怎么处理
-Component：谁来提供能力
-Loop：按什么规则推进
-```
-
-静态插件直接注册 Rust Hook，动态插件通过 ABI 注册 Hook Adapter。第一版只支持启动时注册，不支持 Agent 运行期间热插拔或热卸载。
-
-> **状态（2026-10-22 更新）**：Hook 系统**有意推迟** —— 见 [ADR-0014](adr/0014-follow-up-without-hook-system.md)。
-> `app_loop` 层的 **follow-up（追问）**（设计见 `docs/design-plans/completed/2026-09-15-follow-up.md`）
-> **已落地**：一期判据在 `apps/ys-agent/src/post_turn.rs:66`（`should_follow_up`），
-> 三期清单 + 证据验收在 `apps/ys-agent/src/turn_advance.rs:59`（`advance`），两条入口共用。
-> 本节规范（Hook 系统）仍保持有效，待第二个真实消费者出现再落地。
-> **其协议格（跨回合投递队列）已由 [ADR-0047](adr/0047-input-delivery-target-and-queue.md) 备好**
-> —— `Delivery{origin: System}`，队列住在 app 侧且跨回合存活。
+**若将来真要落地 Hook**（需先有真实消费者）：Hook 按类型分 Observer / Transform / Control，
+按优先级升序执行（同级按注册顺序）；Observer 出错记录并继续，Transform 出错终止当前阶段，
+Control 的决策由 Runtime 执行。只支持启动时注册，不支持运行期热插拔。
 
 ## 7. 静态组合
 
-```rust
-let agent = AgentBuilder::new()
-    .model(model)
-    .tool(ReadFileTool::new())
-    .tool(WriteFileTool::new())
-    .session(MemorySession::new())
-    .events(NoopEventSink::new())
-    .build();
-```
+**装配期把能力折成两个东西**：一张有序工具表 + 一段系统提示词。`AgentBuilder` 只装
+**工具 / Loop / 运行限制 / 工作目录 / 审批 / 摘要 / 系统提示词**——
+模型、会话、事件出口都由调用方经 `AgentPorts` 借入，不在 builder 上（§4）。
 
-```mermaid
-flowchart LR
-    B[AgentBuilder] --> M[Model]
-    B --> T[ToolRegistry]
-    B --> S[Session]
-    B --> E[EventSink]
-    B --> L[AgentLoop]
-    M --> A[Agent]
-    T --> A
-    S --> A
-    E --> A
-    L --> A
-```
+装配面只有一条路径：工具表、系统提示词、工作目录、限制、审批门这五项经
+`AgentBuilder` 交进去；省略 Loop 就回落 `BasicLoop`。**工作目录只换执行位置，
+不改权限配置**（P1）—— 两者是分开的参数，正因如此不能合成一个。
 
-建议通过 Cargo features 控制可选依赖：
+| builder 方法 | 装什么 |
+|---|---|
+| `tool` / `tools` | 有序 `ToolRegistry`（`spec()` 构建期调一次） |
+| `limits` | `RunLimits`（`#[non_exhaustive]`，只能 `default()` + 字段赋值） |
+| `working_dir` | `cwd` 与 `workspace_root` |
+| `approval` | `ApprovalHandler`，由 `ys-loop` 在派发工具前调用 |
+| `agent_loop` | 换 `AgentLoop` 实现；不调则 `BasicLoop` |
+| `summarizer` | 一次性摘要能力（压缩用） |
+| `system_prompt` | 整段提示词文本 |
 
-```toml
-[features]
-default = ["runtime-tokio"]
-runtime-tokio = ["dep:tokio"]
-model-openai-compatible = ["dep:ys-model-openai-compat"]
-session-jsonl = ["dep:ys-session-jsonl"]
-session-sqlite = ["dep:ys-session-sqlite"]
-```
+**注册顺序即语义**：工具表顺序决定 `ToolRegistry::specs()`、系统提示词里工具清单的顺序，
+以及父表/子表的**字节前缀不变量**（§10）。
 
-**运行时依赖边界（ADR-0012）**：不宜对 tokio 做 feature 门控。实际边界是——**纯契约层**（`ys-core`/`ys-event`/`ys-protocol`/`ys-component`）保持运行时无关；**执行层**（`ys-session`/`ys-loop`/`ys-runtime`）可直接依赖 tokio。上表 `runtime-tokio` 一项**不实施**。
+**可选能力靠 crate 边界 + feature 挂上去**，关掉时它不在依赖图里（结构见 `docs/architecture.md` §1.3）。
+当前全仓只有一条 feature 轴：
+
+
+**运行时依赖边界（ADR-0012）**：不宜对 tokio 做 feature 门控。实际边界是——**纯契约层**
+（`ys-core` / `ys-event` / `ys-protocol`）保持运行时无关；**执行层**（`ys-session` / `ys-loop` /
+`ys-runtime`）可直接依赖 tokio。`ys-component` 不经自身代码用 tokio，但经 `ys-session` 间接引入。
 
 ## 8. 动态插件
 
-动态插件用于运行时扩展，不承担安全边界：
+**当前的插件内核是 `crates/ys-plugin`（最小 cordis 内核）**，**不做动态库加载、无 Manifest、无稳定 ABI**。
+它是运行期扩展机制，**不承担安全边界**，不支持热插拔（`docs/principles.md` P2 推论 5）。
 
-```mermaid
-flowchart LR
-    H[Host Runtime] -->|加载动态库| P[Dynamic Plugin]
-    P -->|Manifest| H
-    P -->|注册 Model / Tool / Loop| R[Registry]
-    R --> A[Agent]
-```
+`inject` 声明依赖、`apply` 提供能力，两步之间由内核等提供方进入 Active；
+所有副作用挂到所属 fiber 的效果栈，卸载时按栈反向清理。
 
-插件入口保持最小：
+**硬约束**：
 
-```text
-plugin_manifest
-plugin_init
-plugin_register
-plugin_shutdown
-```
+- **零 `ys-*` 依赖**：`ys-plugin` 不依赖本仓任何其它 crate（`ys-core` / `ys-event` / `ys-protocol` 的
+  normal 依赖树无 tokio 这条边界不被它破）。
+- **撤销即依赖失效**：卸载 / 依赖消失 / `apply` 失败 / `app.shutdown()` 时按**逆注册顺序**
+  自动撤销服务、清理与监听器；`apply` 失败不残留服务。
+- **不跨边界传实现细节**（`docs/principles.md` P2 推论 3）：不跨动态库边界传 Rust trait object、
+  Tokio 类型或跨库所有权对象。
 
-静态组件使用 Rust trait；动态库使用稳定 ABI 和序列化数据。不要直接跨动态库传递 Rust trait object、Tokio 类型或跨库所有权对象。
-
-插件可以注册 Model、Tool、Loop、SessionStore、EventSink 或 Runtime Hook。Hook 的动态调用由宿主侧 Adapter 包装，BasicLoop 不需要知道 Hook 来自静态 crate 还是动态库。
+决策见 ADR-0082。
 
 ## 9. Crate 结构
 
-```text
-agent/
-├── crates/
-│   ├── ys-core/              # 基础数据类型
-│   ├── ys-component/         # Component 与 Registry
-│   ├── ys-model/             # Model 接口
-│   ├── ys-tool/              # Tool 与 ToolRegistry
-│   ├── ys-session/           # Session 接口
-│   ├── ys-event/             # AgentEvent 与 EventSink
-│   ├── ys-loop/              # AgentLoop 与 BasicLoop
-│   ├── ys-runtime/           # AgentBuilder 与 Agent
-│   ├── ys-plugin-api/        # 动态插件 ABI
-│   └── ys-plugin-loader/     # 动态库加载器
-├── adapters/
-│   ├── model-openai-compatible/
-│   ├── model-deepseek/
-│   ├── tools-basic/
-│   ├── tools-todo/           # 计划清单：TodoStore + todo 工具（ADR-0024）
-│   ├── tools-web/            # 联网工具（ADR-0016）
-│   └── session-jsonl/
-└── apps/
-    └── ys-agent/
-```
+分层与依赖方向见 `docs/architecture.md` §1。下表只列当前存在的 crate 与它的职责。
+
+`crates/` 只放运行时核心库，`adapters/` 放可选实现，`apps/` 放可执行入口 ——
+三层的分界是**依赖方向**：核心库不依赖任何适配器，适配器之间互不依赖，
+应用层才把想要的那组合起来。各 crate 的职责看它自己的 `//!` 模块头。
 
 ## 10. Coding Agent 产品层
 
@@ -425,11 +243,10 @@ Coding Agent 是通用 Runtime 之上的独立产品组合，不把文件编辑�
 ```mermaid
 flowchart TB
     UI[Coding Agent CLI / TUI]
-    CA[Coding Agent Assembly]
-    CT[Coding Toolsread / write / edit / bash]
-    CC[Coding Context项目文件 / Git / 指令文件]
-    CP[Coding Prompt]
-    CH[Coding Hooks]
+    CA[Coding Agent Assembly<br/>探测后端 → 折平工具表 → 算提示词]
+    CT[Coding Toolsread / write / edit / bash …]
+    CC[Coding Context项目约定文件 / cwd]
+    CP[Coding Prompt装配期纯函数]
     RT[Generic Agent Runtime]
     MODEL[Model]
     SESSION[Session]
@@ -438,7 +255,6 @@ flowchart TB
     CA --> CT
     CA --> CC
     CA --> CP
-    CA --> CH
     CA --> RT
     RT --> MODEL
     RT --> SESSION
@@ -449,14 +265,23 @@ flowchart TB
 
 | 通用 Runtime | Coding Agent |
 | --- | --- |
-| Model、Tool、Session 接口 | Coding Prompt 和默认配置 |
-| BasicLoop、Event、Hook | 项目上下文发现 |
-| Registry 和插件加载 | 16 个工具（父表；基础 11 元 + 追加段，见下「默认工具」；`remember` 需 `memory = true` 开） |
+| Model、Tool、Session 接口 | 系统提示词与默认配置 |
+| BasicLoop、Event、Loop 可换 | 项目上下文注入（装配期算好） |
+| Registry 和插件加载 | 有序工具表（§10「默认工具」） |
 | 通用消息和运行状态 | CLI、TUI 和 coding session |
 
-第一版优先使用 `BasicLoop + Coding Tools + Coding Hooks + Coding Prompt`。只有在需要自动验证、失败修复、特殊压缩或任务阶段管理时，才增加独立的 `CodingLoop`。
+通用 Runtime **不认识 coding 语义**：文件编辑、Shell、项目上下文、TUI 都在产品层与适配器里。
+外层没有独立的 `CodingLoop` —— 需要不同推进策略时换 `AgentLoop` 实现即可（§2「Loop 可以替换」）。
 
 ### 默认工具
+
+**注册顺序即契约**（顺序决定 `ToolRegistry::specs()` 与提示词里工具清单的顺序，勿重排）。
+真值只在 `builtin_plugins()` 各插件的 `order`（升序折表）—— 测试用**独立的**字面量对账，
+两边都改才能保持绿，这正是它要拦的漂移。
+
+**父表必须以子表 JSON 去末尾 `]` 开头**（前缀不变量）：派发子 agent 时子表是父表的前缀，
+所以子那次请求的 `tools` 段整段命中父的前缀缓存。这条比「子表少了哪几个工具」更紧 ——
+被摘掉的工具必须都在后缀区，否则前缀就断了。
 
 | 工具  | 职责  |
 | --- | --- |
@@ -467,144 +292,385 @@ flowchart TB
 | `grep` | 按内容搜索：优先外挂 `rg`，缺失时降级 POSIX `grep` |
 | `find` | 按路径 / 名字搜索：优先外挂 `fd`，缺失时降级 POSIX `find` |
 | `ls` | 列目录（纯 `read_dir`，不起子进程） |
-| `ocr` | 读图取文字 + 像素坐标（外挂 `tesseract` / macOS Vision，是唯一的图片输入通道） |
+| `ocr` | 读图取文字 + 像素坐标（外挂 `tesseract` / macOS Vision），图片文字的唯一入口 |
+| `view_image` | 只嗅头拿格式与尺寸，把**引用**交给模型适配器，像素与 base64 只在出站时发生 |
 | `websearch` | 联网搜索：走确定的后端链（一张 `const TABLE`，不建 trait） |
 | `webfetch` | 抓网页 → Markdown → 落盘 + 文件头 + 指针，返回绝对路径供 `read` / `grep` 续读 |
 
-**注册顺序即契约**：`read` → `write` → `edit` → `bash` → `grep` → `find` → `ls` → `ocr` →
-`view_image` → `websearch` → `webfetch`（共 **11 个**，这是子表 / 基础表），
-与 `apps/ys-agent/src/toolset.rs::builtin_plugins` 的 `order` 同源 —— 顺序决定
-`ToolRegistry::specs()` 与系统提示词里工具清单的顺序，**勿重排**。
 工具仍实现通用 `Tool` 接口，Runtime 不感知 Coding 语义。
 
-> **真值在哪**：顺序的唯一声明处是 `builtin_plugins()` 里各插件的 `order`（升序折表），
-> 测试侧用**独立的** `EXPECTED_ORDER_FOR_TESTS` 字面量对账 —— 两边都改才能保持绿，
-> 这正是它要拦的漂移。父表 = 本表 + 追加段（`bash_bg` / `subagent_async` / `subagent_send` /
-> `todo`），子表 **就是**本表（子 agent 无后台能力、无清单）。
+### 项目上下文与系统提示词
 
-> **状态（2026-09-17）**：`grep` / `find` / `ls` **已实现**（外挂 `rg`/`fd` → 降级 POSIX `grep`/`find`，绝不下载）；
-> 见 `docs/design-final/search-tools.md` 与 ADR-0015。`git` 工具仍未做。
->
-> **状态（2026-09-18）**：`websearch` / `webfetch` **已实现**，落在新 crate `adapters/tools-web`
-> （**本仓库第一个带网络**的工具适配器；`tools-basic` 保持无网络，由 crate 边界强制）；
-> 见 `docs/design-final/tools-web.md` 与 ADR-0016。至此默认工具共 **9 个**。
->
-> **状态（2026-11-04）**：`ocr` **已实现**，落在 `adapters/tools-basic/src/ocr/`
-> （macOS Vision 优先、`tesseract` 兜底；只读输入，落盘只在 `<temp>/yushan-ocr/`）；
-> 见 `docs/design-final/ocr-tool.md` 与 ADR-0068。至此默认工具共 **10 个**。
+**没有 `ContextProvider`、没有 Hook**：项目上下文与提示词段都在装配期由 `prompt` 模块**纯函数**拼出来，
+`build_system_prompt(cwd, tools, catalogue) -> String`，产出一段文本交给 `AgentBuilder::system_prompt`。
 
-### 项目上下文与 Coding Prompt
+**段序固定 —— 顺序就是缓存前缀契约**：cwd 段 → 角色段 → 工具清单 → Guidelines →
+项目上下文 → skill 目录段。**最末那段每轮都可能变**（skill 目录随盘扫描），排最后
+才不会废掉前面任何一段的前缀缓存；角色段靠前，因为它是切换角色时唯一要变的东西。
 
-`CodingContextProvider` 负责按需发现当前工作目录、项目根目录、`AGENTS.md`、`CLAUDE.md`、`README.md`、`Cargo.toml`、`package.json`、Git 状态和用户显式提供的文件。
+- **工具清单逐字按 `tools` 顺序渲染**（不排序、不查名录）⇒ 提示词与注册表不可能漂移。
+- **skill 段纯追加且在最末** ⇒ 空目录的输出是任何非空输出的**逐字节前缀**；有 `read` 且目录非空才追加。
+- **人的约定文件**：`AGENTS.override.md` / `AGENTS.md` / `YUSHAN.md`（向上找 + `~/.yushan/AGENTS.md`），
+  注入总量上限 16 KiB，**超限整份跳过、绝不截断**；诊断走返回值，**绝不进提示词**。
+- **命中自定义 prompt 时整体短路**：不追加 skill 段。
 
-```rust
-#[async_trait]
-pub trait ContextProvider: Send + Sync {
-    async fn provide(
-        &self,
-        request: &ContextRequest,
-    ) -> Result<Vec<ContextItem>, ContextError>;
-}
-```
+### 流程控制在哪
 
-上下文通过 `before_model_request` Hook 注入，不写入通用 Runtime。Coding Prompt 同样由独立 Renderer 生成。
+**当前没有 Hook 系统**（§6，ADR-0014）。`design.md` 不再列出 Hook 点 —— 原来那份
+`before_model_request` / `before_tool_call` / `turn_finished` 等清单是未实现的设想要项。
 
-### Coding Hooks
+实际承载这些事的机制：
 
-```text
-before_model_request  → 注入项目上下文和 Coding Prompt
-before_tool_call      → 更新操作状态和界面
-after_tool_result     → 整理命令或编译错误
-turn_finished         → 更新会话状态
-run_finished          → 生成变更与验证摘要
-```
-
-### 会话与入口模式
-
-Coding Session 在通用消息之外记录工作目录、模型、Git 分支、Agent 配置和上下文压缩信息。建议提供四种入口：
-
-```text
-ys-agent                 交互式 TUI
-ys-agent -p "task"       单次 Print 模式
-ys-agent --json          JSON 事件模式
-ys-agent --rpc           RPC 集成模式
-```
-
-第一版必须支持交互式 CLI、Print 模式和 JSON 事件模式；TUI、RPC、会话分支和上下文压缩可以后续增加。
-
-**`-p` / `--json` 的回合数**：两条入口都有跨回合推进的外层 `loop`（`apps/ys-agent/src/main.rs:2410`、`:2558`）。
-继续条件只有一份（`turn_advance::advance`）：有未完成清单项则再起一轮，清单为空时退回一期 `git HEAD` 判据
-（`follow_up_on_commit` 开关，至多一次）。模型不写清单且开关关 ⇒ 跑完即退出，与单回合行为一致。
-`Envelope.turn` 逐轮递增，多回合输出可区分。详见 `docs/design-final/todo.md` §1.10。
-
-**会话归属（ADR-0010）**：会话由接线器持有，不由 Agent 持有。`/new` 是**换一条会话日志**（agent 不知情）；队列即该日志「处理到哪了」游标之后的视图。详见 `docs/arch/gap-closure/context.md`。
+| 本来想放 Hook 的 | 现在在哪 |
+|---|---|
+| 注入项目上下文与提示词 | 装配期的 `build_system_prompt`（纯函数，一次算好） |
+| 整理工具结果 | 工具内部与 `ys-tool` 的裁剪（`head_tail`） |
+| 更新会话状态 / 界面 | 事件消费者（`EventSink`）与 app 侧的 `Outbound` |
+| 回合之间再起一轮 | `turn_advance`（Follow-up，见 §6） |
 
 ### Coding Agent 组装
 
-```rust
-let agent = AgentBuilder::new()
-    .model(model)
-    .tool(ReadTool::new(workspace.clone()))
-    .tool(WriteTool::new(workspace.clone()))
-    .tool(EditTool::new(workspace.clone()))
-    .tool(BashTool::new(workspace.clone()))
-    .hook(ProjectContextHook::new(context_provider))
-    .hook(CodingPromptHook::new(prompt_renderer))
-    .session(session)      // 会话实例；agent 不持有其所有权语义，见 ADR-0010
-    .events(events)        // 事件出口；异步推式，见 ADR-0009
-    .build();
-```
+装配是一步：**探测一次后端 → 折平插件声明成有序工具表 → 算提示词 → `AgentBuilder` 建 Agent**；
+模型、会话、事件出口不进 builder，由 `app_loop` 每回合经 `AgentPorts` 借入。
 
-**事件出口（ADR-0009）**：`EventSink::emit` 为异步；信道有界、容量可配，传递 `Envelope { source, turn, event }`。消费者可为 `-p` / `--json` / TUI / 回放。
 
-## 11. 实现路线
+**`limits` 从配置解析，且必须在 provider/model 恢复之后调**（`context_window` 按模型查表）：
+`context_window` 取有效窗口 `min(声明, cap)`、`max_rounds` 取配置、`max_turn_tool_result_tokens`
+取有效窗口的 1/4。`RunLimits` 是 `#[non_exhaustive]`，只能 `default()` + 字段赋值。
 
-1. **最小闭环**：实现 Core、Model、Tool、Session、Event、Loop、最小 ToolRegistry 和 Runtime；Mock Model 可以完成文本回复和 Tool Call。
+**事件出口（ADR-0009）**：`EventSink::emit` 为异步，信道有界、容量可配，传递
+`Envelope { source, turn, event }`。消费者可为 `-p` / `--json` / TUI / 回放。
+工具装配与降级提示的实现在 `apps/ys-agent/src/toolset.rs`，装配级断言在 `assembly.rs`。
 
-2. **可用适配器**：增加 OpenAI-compatible、DeepSeek 和 JSONL Session。
+### 会话与入口模式
 
-3. **静态组件生态**：扩展 Registry、增加可替换 Loop、SQLite Session、UI 适配器和 Runtime Hook Dispatcher。
+Coding Session 在通用消息之外记录工作目录、模型、Agent 配置、统计与压缩信息，
+meta 落在 JSONL 首行（`type` 是必填判别键）。**会话归属（ADR-0010）**：会话由接线器持有，
+不由 `Agent` 持有。三种入口与 `/new`、`/resume` 的行为契约见 §13。
 
-4. **动态插件**：增加 Manifest、稳定 ABI、动态库加载、组件注册和 Hook Adapter。
+## 11. 运行时行为契约
 
-5. **Coding Agent MVP**：组装 Coding Prompt、项目上下文、read/write/edit/bash、Print 模式和 JSON 事件模式。
+结构形态见 `docs/architecture.md` §4。本节写**必须满足什么**。
 
+### 11.1 信道契约（三条死锁雷区）
+
+1. **`emit()` 总走异步路径** —— 若让它先试快路径，满时 `try_emit` 缓冲后返回 `Ok`，调用方以为已投递，
+   **冲刷永不发生** → 终局事件滞留 → 消费者等不到 → 死锁。
+2. **`try_emit` 的 `Err` 仅表示「消费者已消失」** —— 信道满时实现**必须内部缓冲**。
+   理由：同一个 `Err` 在两条路径上被相反处置（自由函数视为「走慢路径重试」，`Forwarder` 以 `let _ =` 丢弃），
+   只有收窄成「消费者消失」二者才自洽。
+3. **一次性模式的消费必须与 turn 并发** —— `-p` / `--json` 用 `tokio::join!` 并发消费；
+   有界信道若无并发消费者，agent 第一次撞满就会等待 → 死锁。
+   且**消费以终局事件为终止条件**，不是等信道关闭（sender 在 agent 侧，不 drop 信道就不会关闭）。
+
+**背压的作用范围**（诚实说明）
+
+| 路径 | 满时行为 | 背压 |
+|---|---|---|
+| 自由函数（循环内） | 先冲 overflow（`send().await` 阻塞） | ✅ 生效 |
+| `Forwarder`（同步回调） | 推入 overflow，无法 await | ❌ 不生效（overflow 上界 ≈ 单次模型响应的增量数） |
+
+后者是「同步回调无法背压」的固有取舍，非缺陷。
+
+### 11.2 取消即消息
+
+`Boundary::Abort` 与 `Steer` 共享同一条有序通道，谁先到由入队顺序决定。
+三条硬约束：**每回合新建 `BoundarySource`**（`Abort` 永久置位，复用会让上一回合的取消立刻取消之后每个回合）、
+**`Abort` 入队即置位但不随 `take` 清除**、**app 循环空闲期丢弃残留边界消息**。
+
+### 11.3 生命周期策略
+
+「消费者消失后怎么办」是可配策略，不是写死的规则。
+
+| 策略 | 消费者消失后 | 适用 |
+|---|---|---|
+| `StopWhenConsumerGone`（默认） | 以 `Err(LoopError::Event(SendFailed))` 终止当前 run | 交互式 CLI / TUI |
+| `ContinueWithoutConsumer` | 继续跑（靠事件落盘兜底） | 后台长任务 |
+
+**关键规则**：**消费者消失时不打断正在进行的轮** —— 干完当前轮再看策略，避免把正在写的文件砍一半。
+**注意「收摊」的返回类型**：是 `Err`，**不是**「与用户取消同类」；取消路径返回
+`Ok(RunResult { stop_reason: Cancelled })`。二者不同。
 
 ## 12. 测试矩阵
 
-| 模块  | 重点测试 |
-| --- | --- |
-| `ys-core` | 消息、Tool Call、事件和序列化；**终止原因（含 `NoOutput`）的序列化字面量契约**；`ToolResult.end_turn` 默认省略键、为真时往返 |
-| `ys-tool` | `head_tail` 头尾混合裁剪**纯函数**（无 IO、无全局状态）：`omitted_bytes` 报出**源文本**中被跳过的字节数（含行尾与行间换行符）；**预算不放宽**：头 ≤ `head_bytes`、尾 ≤ `max_bytes − head_bytes`、头尾合计 ≤ `max_bytes`、头尾行数之和 ≤ `max_lines`；头尾不重叠；单行超预算 ⇒ **须**取该行的**前缀**而非整段让位；取不到时必须报出 `omitted_bytes`（不得静默丢失）；**恒等式**：源文本字节被「头 + 跳过段 + 尾」完整瓜分；crate 根可达（`ys_tool::head_tail`） |
-| `/effort`（思考档位） | `EffortLevel` 七档 `FromStr` / `Display` / serde 往返（`default` 与未知值被拒）；`SetEffort` 协议双形态往返；`SessionMeta.effort` 可缺省与往返；有效强度 = 会话覆盖 > 配置默认（`high`）；provider 能力门控（`supports_reasoning_effort`）；`set_effort` 重建模型 / 无凭证清空 / 不支持提示；`/resume` 还原、回合末三态写穿；TUI 四形态解析与本地显示 |
-| provider 方言与目录过滤 | **方言折叠**（`EffortDialect`）：`Verbatim` 逐字透传；`Glm` 按代际折叠（5.3 / 5.2 / 更早三代际逐档）；`Mimo` 折叠到该端点实测合法集（`off`/`minimal`→`low`、`xhigh`→`max`）；白名单外取值不发；**模型级门控 fail-closed**（识别不出模型身份 ⇒ 不发）；**跨方言不外溢**（折叠不得改变别的 provider 的 wire 值）。**目录过滤**（`catalog_exclude`）：按 id 的 `-` 分段精确匹配（非子串）；过滤发生在「取起始模型」**之前**；过滤规则只挂指定的 provider；目录排除词表 ≡ 「音频词表 ∪ 禁用词表」 |
-| `BasicLoop` | 文本回复、工具调用、模型错误、工具错误、取消、最大轮数、增量拼接与终态消息一致、截断保护；**工具超时闸（工具声明 → `bash_timeout` → 300s）**；**并行批闸门与保序**（默认串行 `C1,R1,C2,R2` 不变；全 safe 才并行 `C1,C2,R1,R2`；混合退回串行；`max_parallel_tools` 限流）；**空 / 纯思考响应 ⇒ `NoOutput`**（不再静默当 `Completed`，空白字符同样算空）；**空响应重试一次**（首轮空 + 次轮正常 ⇒ `Completed`、`rounds == 2`；两轮空 ⇒ `NoOutput`、`rounds == 2`；`retry_empty_response = false` ⇒ 首轮即 `NoOutput`、`rounds == 1`）；**截断续写一次**（纯文本截断 ⇒ 回喂续写催促 + 继续，续写后完成 ⇒ `Completed`、`rounds == 2`；续写仍截断 ⇒ `Truncated`、`rounds == 2`；带工具调用的截断仍整批作废 + 继续，不设上限）；**回合级工具输出闸门**（超预算降最旧、保留最新、配对完整；`budget = 0` / 未超预算 ⇒ 会话逐字节不变）；**重复工具调用批闸**（连续同形批到 `repeat_nudge_at`：命中批跳过不执行、不发 `ToolCall`、回 `is_error` 且 ToolUse/ToolResult 配对完整；下一轮 `AdviceInjected{kind: Repeat, threshold}` 不落 session；同一连串只提醒一次、换签名/空批重新起算；收卷轮优先作废其余提醒；库面默认 `0` 关闭、app 默认 `3`；含 `subagent_await` 的批免于跳过）**；**工具请求结束回合**（`ToolResult.end_turn` 在并行段与串行段都传播，回喂后直接 `StopReason::Completed` 收场，不再调模型）|
-| `插话打断工具`（ADR-0091） | **探针非消费**（`has_pending_steer` 后 `take()` 仍取回；队列 `[Compact, Steer]` 取走 `Compact` 后仍为真）；**只认 `Steer`**（`Compact`/`Deferred`/`Abort` 不置位）；**`Abort` 优先于 `Steer`**；`Steered` 结果 `is_error=false` 且已产出输出照旧回喂；`Compact` 不打断（跑到 `Eof`）；**同批剩余串行调用被跳过**（不发 `ToolCall`、配对完整）；**`ChildBoundary` 探针只看 `own`**（父插话不打断子）；`ocr` 候选链被打断即短路不试下一后端；TUI 「正在打断…」 → 「已进入上下文」 |
-| `TUI 滚动`（视窗化） | **视窗渲染 ≡ 整段渲染**（逐行相同）；N4（逐条目折行之和 == 整段折行）；**视窗有界**（送进渲染的行数 ≤ 视窗高 + 1，与 transcript 长度无关）；内容未变 ⇒ 不重新解析；**视窗原地不动**（新内容到达不把视窗拽回底部）+ 状态行「↓ 有新内容」提示位；跳到最新/最早（`End` / `Ctrl+End` / `Ctrl+↓` / `Ctrl+Home` / `Ctrl+↑`）；`PageUp/PageDown` 步长 = 视窗高 − 1（ADR-0045） |
-| `Registry` | 注册、查找、重复名称和缺失组件 |
-| `Session` | 追加消息、保存恢复、空会话和损坏数据；损坏行跳过计数，悬空 `ToolUse` 合成错误结果并先原子落盘，修复摘要一次性取出 |
-| `EventSink` | 事件顺序、失败传播和 Noop Sink |
-| `HookDispatcher` | Hook 顺序、Observer 错误、Transform 修改和 Control 决策 |
-| 动态插件 | Manifest、ABI 版本、组件注册、Hook 注册、初始化失败和生命周期 |
-| Coding Agent | 项目上下文发现、四个默认工具、Print 模式、JSON 事件和会话恢复；会话默认新会话（零目录扫描）、`--resume`（pick / 指定 / 非 TTY 与空列表的两种收场）、meta 首行（title/provider/model/tokens）与 resume 的模型恢复优先级（`cfg` 完整凭证 > meta > `state.toml` > 首个有凭证）；**恢复韧性**：悬空工具调用补错误结果并先落盘，坏行跳过计数，修复摘要三模式可见且排在会话回放之后（ADR-0043）；**退出时三模式都打 `session: <id>`**（TUI 退出回放后 / 一次性收尾，仅对已落盘会话，见 ADR-0032）；**工具调用效率**：bash 描述写明 cwd 契约（每次从工作区根起新 shell、`cd` 不跨调用）、`read` 描述点明 `offset`/`limit` 区间读、只读工具（`read`/`grep`/`find`/`ls`）声明 `is_concurrency_safe`（批内全只读才并行，混入 bash/write/edit 自动退回串行，见 `apps/ys-agent/src/toolset.rs` 的准入表测试）；**工具调用可观测性**：debug 结构化日志的 `tool_call` 记录带 `command_fp`（重复命令的稳定指纹；命令类工具给数字、非命令类工具给 `null`；只落指纹、不落命令正文）；**单回合输出收窄**：`grep` 专用结果预算（单条 ≤ 16 KiB，截断 notice 带收窄指引）、软阈值提示（≥8 KiB）、`context` 上限（≤5）、`read` 大结果软阈值提示、「先窄后宽」guideline；**空产出（`NoOutput`）三处可见**：TUI 一行 System 提示 + `-p`/`--json` 退出码 1 + stderr 一行；TUI：turn 活渲染（提交即见 + Working 动画 + Turn 行）、事件路径取消、slash 命令时 TUI 让位（真实终端执行）、退出回放按 thinking 开关打印对话、单键退出、默认仅对话窗口（status/footer 可选面板）；**subagent 派发**：P0 前缀指纹（父 13 元 = 10 基础 + `bash_bg` + `subagent_async` + `subagent_send`，子 10 元，同表构造两次逐字节相同，追加段顺序即契约）、`subagent_async` 工具（子失败不拖垮父 + `is_error`）、usage 上卷、**每回合派发总量上限**、产物目录 sweep 与 `[paths].subagents`、`model` 名解析失败 fail-closed、父子提示词的能力边界声明（按工具表派生）；**工具表元数契约**：父表**不含**已删除的同步 `subagent`（精确相等断言，非子串）；**新增工具同步上移元数**（`ocr` 已注册：子表 10 元 / 父表 13 元 / explore 子表 8 元，子表仍是父表 JSON 的字节前缀）；**TUI 问答边界**：每条非首条可见 `User` 之前恒 2 行空白（首条不留白；滚动数学与退出回放同形）；**TUI 行动块**：条目按 `LineClass` 分 `Prompt`/`Action`/`Content` 三类，行动块（思考 + 工具）缩进 2/4 格并降为暗灰，类别变化处留 1 行块边界（与问答边界正交叠加；不可见条目不留白） |
-| `subagent_await` 声明式等待（ADR-0094、`docs/arch/wait-pause/design.md`） | 真实会话 id 置位与核销（`SubagentRunner::session_id()` 与 `deliver` / `is_parked` 同源）、空集合不 park、全量句柄与双路投递才解除、会话隔离；`end_turn` 立即收场且追问链 `Advance::Parked` 暂停；结果到齐自动起新回合；重复调用不被 `RepeatTracker` 跳过 |
-| 后台命令执行 | 落盘目录契约（`[paths].bg` 须为**绝对路径**；缺省 `<root>/bg`）；句柄单调递增且**永不复用**、条目带会话字段并在 poll 时核对（跨会话句柄不命中）；六个清理点（abort / 回合预算到点 / `/new` / `/resume` / 进程退出 / panic 兜底）**按会话过滤**；轮询按字节偏移**只给增量**；`bash_bg` / `bash_poll` 的 spec、工具表指纹与并行准入（两者**均非** `is_concurrency_safe`）；两个工具**已注册**进父表（父 13 元 / 子 10 元 ⇒ 子 agent 天然没有后台能力），as-built 见 `docs/design-final/coding-agent-tui.md` §19 |
-| 任务延迟优化（`docs/arch/task-latency-optimization/`，A1–A7） | **A1 度量**：`TurnTotals` 多轮累加（`rounds` / `tool_calls` / 三段耗时 / `input_tokens` / 缓存桶）与 `summary_line` 定形行（整数、grep 友好、无浮点漂移）；缓存分母**只算上报过的轮**、全未上报 ⇒ `cache_pct=n/a`；**读数只进 debug 与 bench**（`ev="run_reading"` + `bench-summary.json`）—— `-p` / `--json` 不打运行读数（stdout 只给结果、stderr 只在异常时说话），TUI transcript 也不装读数，状态行尾段改为 locale 钟点 `HH:MM` + 会话时长（ADR-0067）；**A2**：`read` 的 `required` 不含 `path`、与 `paths` 对齐，只给 `paths` 成功，两者都缺 ⇒ `InvalidInput`；**A3**：探索侧聚合命令指引（门控 `read|grep|find|ls` 任一）——含 `Explore with one command` / `rg -n --context` / `.gitignore`，且**不含**旧四条逐工具禁令；写入侧 `edit`/`write` 指引（门控二者任一）——`never with scripts`（脚本化写入绕过精确匹配）、**允许多次调用拆分**；**A4**：回合内**累计**工具调用数（单调、多调用轮不清零），到阈值（默认 12）**且 `tpr < 1.5`** 才注入并阈值翻倍（12→24→48）；`tpr >= 1.5`（已在批处理）**不触发也不推进阈值**、不落 session；**A5**：`effective_context_window = min(声明, cap)`（`cap=0` 不封顶）且压缩触发 / 保留 / 回合预算三处同源，`child_limits_for` 不绕过父 cap（父 200k + 子声明 1M ⇒ 子 200k），`/status` 在 declared ≠ effective 时渲染 `200k / 1M (capped)`；**A6**：`soft_round_advice_at` 默认 60、触发后 60→120→240 翻倍、每回合重置、不落 session、`0` 关闭；**提醒通道**：注入优先级 `narration > A4 > A6`、**每轮至多一条**、未发标志顺延不清零 |
-| subagent `explore` 模式（`docs/design-final/subagent-explore.md`） | **`SubagentMode` 解析**：缺省 / `"general"` ⇒ `General`、`"explore"` ⇒ `Explore`，其余值（含非字符串）⇒ `InvalidInput` fail-closed；**工具集**：explore 子表 8 元且不含 `write`/`edit`，general 仍 10 元；**硬预算**：`EXPLORE_MAX_ROUNDS = 8` / `EXPLORE_WALL_CLOCK = 300s` 与父配置取 `min`，general 不受影响；**提示**：explore 不加载 `<project_context>`、含 `EXPLORE_SEARCH_METHOD` 与有界 `EXPLORE_REPORT_FORMAT`、无 narration 指引；**派发指引**：父提示的成批探索指引（`mode="explore"`）门控 `subagent_async` 在场才渲染、子提示不含；**stdin**：`bash` 子进程 stdin 为 `Stdio::null()`（读 stdin 的命令不阻塞） |
-| subagent 异步收敛（`docs/design-final/subagent-async.md`，ADR-0065） | **①`subagent_send` 通路**：`send("sa1.1", msg)` 后子的 `own.take()` 得到 `Boundary::Steer` 且角色为 `Role::User`、正文逐字相等；`BasicLoop` 的 `drain_boundary` 在下一个轮边界 append 并 `continue`，该 Steer 出现在下一轮 `ModelRequest.messages` 里；**②fail-closed**：未知 handle / 已收尾（`Weak` 升级失败）⇒ `Err` 且正文含当前有效 handle 列表（变异：返回 `Ok` ⇒ 红）；**③句柄跨回合唯一**：两个不同 turn 各派发一次 ⇒ `sa1.1` / `sa2.1` 不相等且匹配 `^sa\d+\.\d+$`（变异：turn 硬编码 ⇒ 红）；**④父回合不等待**：子模型睡 400ms，父第 1 轮派发后立刻给最终答复 ⇒ 父回合收场时子仍在跑；**⑤结果自动起回合**：父回合结束后子才返回 ⇒ 出现第二个回合（父 `complete` 被再次调用）、该回合请求含子结果正文、且全程无 `Request::Prompt`（变异：唤醒臂改 `continue` 只提示 ⇒ 红）；**⑥工具表元数与名字**：父表 13 元且不含 `subagent`、含 `subagent_async` / `subagent_send`，追加段顺序 `bash_bg` → `subagent_async` → `subagent_send`，子表 10 元（不含追加段三个工具）；`SubagentAsyncTool::is_concurrency_safe() == true`；**⑦插话后仍能收尾**：子跑 ≥2 轮、中途 `send` 一条 ⇒ 子 `stop_reason == Completed`、转录 `.md` 已落盘、不出现 `LoopError`（变异：`take()` 吞掉 `Steer` ⇒ 红）；**⑧表语义**：`deliver` 已绑定 ⇒ 直接进边界源（返回值 `true`）、未绑定 ⇒ 留表（`false`）且 `has_pending` 为真；`has_pending` **只读不取**（连续两次为真，`take_pending` 一次清空）；晚 drop 的旧绑定不抹掉新落点（代数）；`notify_one` 存 permit ⇒ 无等待者时唤醒不丢 |
-| 插件内核（`ys-plugin` M1，`docs/design-final/plugin-kernel.md`） | **六态生命周期 + `inertia` 互斥**：`Pending → Loading → Active`，`apply` 失败 ⇒ `Failed`（副作用已撤销），依赖消失 ⇒ `Unloading → Pending`；**依赖唤醒连锁**（先挂消费者后挂提供者、A→B→C 到不动点）；**逆注册序撤销 + 单个清理 panic 不阻断其余**（`catch_unwind`）；**双次 dispose no-op**（`Disposer` 与 `fiber.dispose()`）；**撤销即依赖失效**（下游自动卸载、再 `provide` 重载）；**`apply` 失败不残留服务**；**事件按名字绑定契约**（同名换负载类型 ⇒ `EventPayloadMismatch`、换模式 ⇒ `EventModeMismatch`）；**瀑布快照游标**（分发途中注册不影响在飞链条；不调 `next` 即短路）；**`shutdown` 撤销根与全部子 fiber 的 `provide`/`on`/`effect`**；**锁序 `services → state → inertia`**（`provide` 释放 `services` 锁后才唤醒，并行 `provide` + `plugin` 不超时）；**零 `ys-*` 依赖、零 tokio 边界未破**（`ys-core`/`ys-event`/`ys-protocol` 的 normal 依赖树无 tokio） |
-| 代码规模（`scripts/lint-fn-length.py`，ADR-0081） | 函数长度上限 **100 代码行**（排除空行、行注释与块注释；`fn` 行到函数体右花括号）：扫描器自测（`--self-test`，含注释/字符串/原始字符串/生命周期干扰字面量）、`par-test.sh` 每次测试前先跑 lint 与自测、超限即失败（退出码 1）、不得用 `#[allow(clippy::too_many_lines)]` 绕过 |
-| 函数名长度（`scripts/lint-fn-name.py`，ADR-0090） | 非测试 fn 名上限 **32 字符**；**测试函数全部豁免**（`#[test]` / `#[tokio::test]` / `#[cfg(test)] mod` 内 / `tests/` 目录）：扫描器自测（`--self-test`，含注释/字符串里的 `fn` 不误报、测试属性与 `cfg(test)` 块豁免边界、32 过 / 33 报）、`par-test.sh` 每次测试前先跑自测与 lint、超限即失败（退出码 1）；参数表过宽时折成 `ToolOpts` 类结构体而不是把参数名写进函数名 |
+### 12.1 每层必须覆盖什么
 
-## 13. 总结
+| 层 | 必须覆盖 |
+|---|---|
+| 契约层（纯同步 `#[test]`） | 序列化字面量、往返、`FromStr`/`Display`、`#[non_exhaustive]` 消费 |
+| 执行层（`#[tokio::test]`） | Loop 终止与失败语义、并发准入、取消、事件顺序、恢复韧性 |
+| 集成（`tests/`） | 跨 crate 闭环；`CARGO_BIN_EXE_*` 起真实子进程测 stdout/stderr 与退出码 |
+| 端到端 | 真实 API（`#[ignore]`）必须能跑，且**不得留失败用例** |
 
-```text
-用最小的核心类型表达 Agent 状态，
-用独立组件提供模型和工具，
-用可替换 Loop 驱动执行，
-用事件流连接 UI、日志和持久化，
-用 Hook 参与生命周期和流程控制，
-用静态编译获得轻量性，
-用动态插件获得可扩展性，
-用独立 Coding Agent 组合提供代码开发体验。
-```
+**新增模块或接口改动必须对应本矩阵** —— 没有对应测试就不能算做完。
+
+### 12.2 测试替身（均为生产导出，供跨 crate 复用）
+
+| 替身 | 位置 | 用途 |
+|---|---|---|
+| `MockModel` | `ys-model` | 预写响应队列（`push_text` / `push_tool_call` / `push_error`） |
+| `CollectingSink` | `ys-event` | 收集 `AgentEvent` 供断言 |
+| `NoopEventSink` | `ys-event` | 静默丢弃 |
+| `FailingSink` | `ys-event` | 第 N 次起失败（覆盖「消费者消失」路径） |
+| `MemorySession` | `ys-session` | 内存会话 |
+| `FakePrompter` | `ys-tui-coding` | 注入模态问答路径（`resolve_prompt` 单测） |
+
+**并行安全的纪律**（都是踩过坑的）：临时目录名必须含**进程内原子序号 + `process::id()`**
+（macOS 的 `as_nanos()` 只到微秒级，并行测试会撞名）；进程级 env 改写必须走
+`test_env::env_lock()` + `EnvRestore`；**测试产物一律落仓库 `./tmp`**（`scripts/test-runner.sh`
+把 `TMPDIR` 钉到 `./tmp/tmpdir`、`GIT_CEILING_DIRECTORIES` 钉到 `./tmp`；沙箱探针用 `./tmp/outside`），
+绝不能写用户 `$HOME` 或系统临时目录。
+
+## 13. 入口与切换
+
+### 13.1 三种入口模式
+
+三种模式**互斥**（一次跑一个），共用同一套 `Agent` 与 `Wiring`；**只有 TUI 走三信道 / 两线程**
+（图见 `docs/architecture.md` §1.2、§4.1）。
+
+| 模式 | 怎么跑 | 消费 |
+|---|---|---|
+| 交互（默认） | `rt.spawn(app_loop)` 后当前线程阻塞跑 `ys_tui_coding::run` | 经三信道 |
+| `-p 任务` | `run_single_turn`（`run_turn` + `begin_turn(1)`） | `tokio::join!` 消费 `Envelope`，取 `TextDelta` 打印 |
+| `--json 任务` | 同上 | `tokio::join!`，逐行序列化 `Envelope` |
+
+**三模式统一落盘**（`persistent_new` / `resume`），共用同一个回合末 meta 写入点
+`finalize_turn_meta`；三模式退出时都把 `session: <id>` 打到 stderr（stdout 是数据流），
+共用 `main::session_exit_line`，使任何一次运行都能被后续 `--resume` 找回。
+`Wiring::ephemeral`（`MemorySession`）已降为测试专用。
+
+**默认新会话**：启动不再隐式恢复「最近会话」；恢复只走显式 `--resume`（裸 flag = 列表选择，
+`--resume <id>` = 指定 id）。`resolve` / `pick` 在**起屏 / 建 runtime 之前**解析（读回的 meta
+参与模型选择）；列表为空 ⇒ 回落默认新会话；非 TTY 且裸 `--resume` ⇒ stderr 打列表并报错退出。
+
+
+**`-p` / `--json` 的回合数**：两条入口都有跨回合推进的外层 `loop`。继续条件只有一份
+（`turn_advance::advance`）：有未完成清单项则再起一轮，清单为空时退回一期 `git HEAD` 判据
+（`follow_up_on_commit` 开关，至多一次）。模型不写清单且开关关 ⇒ 跑完即退出。
+`Envelope.turn` 逐轮递增，多回合输出可区分。
+
+### 13.2 `/new`：换一条会话日志
+
+**`/new` 不是「告诉 agent 重置」，而是换一个 `Wiring` 的 session —— agent 全程不知情**
+（ADR-0010）。会话由接线器持有，不由 `Agent` 持有；agent 下次只是被喂一个新 `Session`。
+
+**惰性创建**：`/new` 只换 `session` 句柄，**不预建空文件**（首次 `append` 才落盘），旧文件保留。
+运行期恢复（`/resume`，仅 TUI）与之同构：切换是**替换而非合并**，磁盘上的旧文件不删；
+切换失败不改状态。
+
+### 13.3 输出与诊断三分
+
+**按时机三分**：
+
+| 时机 | 去处 |
+|---|---|
+| 启动期（TUI 未起） | **stderr** |
+| 命令期间（有 TUI） | **`Outbound::Output`** → transcript |
+| 退出时 | **stderr**，但**仅当 stdout 是终端**（ADR-0067） |
+| 库内部 / 随时 | **日志文件**（落点在装配期冻结进 `Config::log_path`） |
+| debug 运行期间（默认开） | 独立 JSONL 文件，**不占 stdout / stderr** |
+
+**硬约束**：`capabilities.rs` **绝不 print**；一次性模式的 stderr 正常路径**完全为空**
+（只在消费侧出错时写一行）；**运行读数不上人读出口**（只落 debug 与 bench）。
+
+**用量三个数的关系**（`--json` 与任何外部消费方必读）：`RunFinished.usage` 是本回合主对话轮的消耗，
+**不含**压缩；压缩走 `RoundUsage{purpose:"compaction"}` 与 `RunResult.compaction_usage`。
+**本回合总花费 ≈ `RunFinished.usage` + 所有 `purpose:"compaction"` 行的和。**
+**命中率的分母是 `hit + miss`，不是 `input_tokens`**（后者含缓存命中，拿它当分母会算错）。
+
+## 14. 功能面（已成体系）
+
+以下各功能面的设计意图与不能动的约束。具体数值、阈值与落点不写在这里（它们会过期）——
+要改某块时去读代码与测试；决定为什么这么定的在 ADR。
+
+### 14.1 上下文窗口与压缩
+
+**窗口是四级链，按 `model` 解析（不按 provider）**：配置 → provider 目录自报 → 内置表 → 兜底。
+兜底取**偏大**的一侧 —— 估小会顶到服务端上限，估大只是多压一次。压缩与预算一律用**有效窗口**
+（声明与 cap 取小）。
+
+压缩的约束：**保留段首条不得含 `ToolResult`**（其配对 `ToolUse` 已被摘要掉 ⇒ provider 400，
+且会话已落盘 ⇒ 之后每回合都 400，会话被锁死到 `/new`）；两段都必须非空；
+**失败零副作用**（`execute()` 不改任何东西，应用由调用方做）；**不落占位符、不伪造 assistant ack**
+（伪造的模型输出会进 JSONL、重启当真实发言重放）。
+
+### 14.2 Skills
+
+扫描根：项目级优先，同名项目级覆盖用户级。
+
+**两条激活路，且零新工具、零新协议变体、零新依赖**：模型自主读系统提示里的目录段（用既有 `read` 打开），
+或用户 `/skill-name` 展开成信封。目录段门控：工具表里有 `read` 且目录非空才追加。
+`disable-model-invocation` ⇒ 不进目录段，只有人敲才展开。
+读不出 / 未知命令 ⇒ **原样发普通消息**，不塞半截指令。
+**回合边界扫盘比对**，变了才换快照并重建 agent（先 build 成功再 swap，不留半换窗口）。
+
+### 14.3 角色与主 agent 视图
+
+**同一份角色定义，两个视图** —— `/agent <name>` 切成主 agent，`subagent_async{…, agent:"<name>"}` 派成子 agent。
+
+- 角色**只过滤基础表**，追加段恒在（它仍是最新的末位）。
+- 内置 `plan` 是唯一内置角色：**不进磁盘扫描、同名目录不得覆盖**。
+- 子 agent 的上下文窗口按**子模型 + 归属 provider** 取 —— 继承父窗口是静默错。
+
+### 14.4 子 agent
+
+**只有一个派发工具，父回合不等子 agent**：结果经进程级投递表跨回合送达，回合已经结束就
+**自动起一个新回合**；`subagent_send` 给仍在跑的子 agent 插话。
+投递表、在跑计数、handle 注册表都是**进程级** —— 会话重建不能让它们消失。
+
+只读子 agent 有硬预算（轮数与墙钟是**或**关系，任一先到即进收卷轮）与固定回报契约。
+`subagent_await` 的暂停用 `ToolResult.end_turn` 让 Loop 立刻收场，再由 `Advance::Parked` 阻止追问链推进。
+
+### 14.5 跨会话记忆与复盘
+
+**真值在磁盘 `MEMORY.md`**，内存里那个只是镜像；`remember` 是模型唯一的写入面。
+同 id 项目级**整条替换**用户级。`/new` **不换根** —— 跨会话存活是记忆的全部意义。
+
+- 回合边界注入判据：索引非空 ∧ 历史里没有当前哈希的标记 ∧ 本会话未回显。
+- 条目正文里的块边界标签**渲染时转义** —— 磁盘真值必须是人的原话，否则正文可伪造块边界注入指令。
+- **自学习默认开**：回合末让父 agent 自己再跑一回合（同提示词、同工具表、同模型
+  ⇒ 命中前缀缓存）把跨会话仍成立的事实写进记忆。攒够阈值才跑，本回合写过就清零。
+
+### 14.6 目标与追问
+
+- **目标**不落盘，`/goal clear` 作废。回合到顶起一个收卷回合。
+- 注入块与收卷块**只由目标原文决定**（不含回合序号）—— 含序号就是每回合一笔全价尾字节，前缀缓存失效。
+- **要不要再来一轮只有一份判据**，TUI 与 `-p` / `--json` 共用。
+- 计划清单真值不在会话里；回合边界按「状态变了 ∨ 历史缺标记」渲染成 `Role::Harness` 追加到尾部。
+
+### 14.7 受管 worktree
+
+`ys-agent worktree {create, attach, list, remove}`：一个需求一棵 git 工作树。
+落点在仓库写根内 —— 「模型能写的地方」不随目录变（P1）。
+
+- `create` 建树并以新树为工作区启动，`attach` 绑定既有树，两者共用同一注入点。
+- `bash` 的可选入参 `worktree`：只换执行位置，**不改会话工作区**。
+- 全仓**唯一 spawn `git` 的模块**；树名落 `<git>/info/exclude`，不进 PR diff。
+
+### 14.8 平台契约
+
+Windows 可编译、可运行：shell、进程终止、文件锁、沙箱各有 Windows 实现。
+平台差异集中在执行器与 `ys-seabox` 两个点，其余能力（工具 / TUI / 会话 / 记忆 / web）不降级。
+
+### 14.9 工具与输出边界
+
+- 模糊匹配的替换必须在原文空间做，命中区间外的字节（零宽字符、弯引号、行尾空白、BOM）逐字节保留；否则模糊匹配会悄悄改坏内容，甚至拆散 emoji 的 ZWJ 序列。
+- 精确命中必须按精确口径判断唯一性；一旦统一按归一化空间计数，同批里另一条需要归一化的 edit 会把“原文只出现一次”算成歧义，模型加多少上下文都无解。
+- 无改动的判定只落在原文或请求层面，任何一层判定为“无改动”都报错且不写文件；用归一化等价来判定 no-op，会拒绝真实的空白改写。
+- 每路输出必须做有界尾部收集；超限时只丢弃最旧前缀，并继续读到 EOF，绝不杀进程。杀掉进程会让模型拿不到退出码。
+- 截断通知必须按“落盘的是全文还是只有尾部”分别显示 Full／Partial output 指针，否则模型会把尾部当成完整输出。
+- 图片输入只能通过外部进程完成，不能引入图像解码依赖；尺寸读不到时降级为 0x0，落盘失败时退回内联并附 notice，都不升级为工具失败。落盘只是投递方式。
+- “图里没有文字”是有效观测（is_error=false），引擎零输出才是故障；按置信度过滤或把空结果当错误，都会静默吞掉真文本。
+- 头行、行级、词级输出格式是逐字节契约，内联与落盘必须同格式。
+- 截断意味着这一轮模型没说完。同批工具调用必须整批作废，并合成错误结果回喂，不做“只丢被掐断的那条”；废弃批还必须保持 tool_use 与 tool_result 成对，否则真实 provider 拒收。
+- 被截断绝不能判 Completed；带工具调用的截断整批作废后继续循环，纯文本截断先续写一次，第二次才以 Truncated 诚实收场。
+- 截断分支不得进入审批（不执行就不该弹审批），也不得消耗模型调用。
+- 回合级闸门只降级更早的工具结果，最新一条永不降级，且不改块类型与 tool_call_id，只缩 content、不增删消息；否则会与窗口压缩、配对完整性冲突。
+- 降级必须幂等（靠固定哨兵 notice），预算判定按降级后残量；下界保守钳制，宁少降级不误删更早历史。
+- 两个开关的默认值都是承重默认。闸门默认关闭，未知消费者必须逐字节不变，所以 app 侧必须显式设非零才会生效。
+- 截断通知必须带收窄指引（“截断而无指针”正是要治的最坏形态）；软阈值只在未硬截断时触发，二者不重复。
+- 空产出必须在 TUI、退出码、stderr 三处同时可见；单靠一个符号用户读不懂。
+- 优先使用环境已有的 rg／fd，缺失才降级 POSIX，绝不下载；绝不 sh -c，达上限要杀整个进程组，否则孙进程漏网成孤儿并攥住管道。
+- 退出码判定先看 stop 再看 code：我们杀的不是错误、无命中不是错误、读到了输出却零 match 事件才是格式漂移错误。
+- 排除目录只作用于降级路径；受管树的排除按“搜索根前缀”过滤命中，不把路径 glob 交给 grep，否则 cwd 落在树里会把整棵树排掉。
+- ToolUse.arguments 的契约是 JSON 对象，降级目标必须是 {} 而非 null；坏块落盘后每回合都在 round=1 失败，用户只能 /new。
+- 产生端、发送端、加载端三道护栏互相不可替代；加载端的自愈必须先落盘再交出，否则下次 resume 再失败。
+- 越界 offset 必须报错并给出真实行数（只报越界等于让模型再猜一次）；但单目标错误不拖垮整批。
+- 被截断丢掉的部分不能永久不可达，必须给出可 read 的落盘路径。
+
+### 14.10 联网工具
+
+- 两个 web 工具恒注册，不按登录态或配置增减；降级一律发生在调用期。工具面会变会被模型读成“我记错了”。
+- 搜索链顺序是确定的常量表，无动态选择；空结果停链（空结果=真没结果）、错误换下一家、用户取消整链停且不算失败。
+- 搜索凭证不得复用模型网关的 key 或同名环境变量；抓回内容绝不写进 workspace，且文件头部带不可信警示。
+- 额度和冷却必须在发请求前原子预扣、发出即计；换 key 才归零，同 key 重写不归零。
+- 摘要失败、跳过都是错误结果，不是工具失败（is_error=false）；用户取消则不回落头部正文。
+
+### 14.11 模型与 provider 方言
+
+- 请求历史与工具表是共享快照，clone 必须 O(1)，写路径在快照释放后仍能原地追加；否则每回合都深拷贝整段历史。
+- ModelRequest 不派生 serde 是设计——它是进程内调用契约，跨线格式归适配器内部类型。
+- HTTP 200 但正文不是 SSE 必须判为故障；否则零 delta 会被当成合法空回复，故障看着像正常收尾。
+- 缺 Content-Type 一律放行（缺头不构成证据），判定用 essence 精确等于而非 contains。
+- 这类失败是 Fatal，不消耗重试预算；错误路径的正文读必须有界并带超时兜底，不能在网关半吐 body 时挂死。
+- “流已开始后中断”必须与其它 provider 失败分开上报，循环层只对前者重发；否则会把适配器重试预算再乘一遍。
+- 重发前必须发作废信号，让 TUI／-p 丢弃本轮已渲染的增量，用户不应看到半截输出。
+- 用户可见错误必须带 source() 链根因；只给最外层一句等于不可诊断。
+- 模型名只有目录一个来源；拿不到目录的端点用种子写进缓存（种子就是目录、被真实目录整体覆盖），不在视图层另开一份内置名单。
+- reasoning_effort 必须在本地按模型代际映射后下发，且 off 不是该端点的合法 wire 值；直接透传配置值会 400。
+- 目录过滤必须作用于“进缓存前”和“选起始模型前”两处；只在展示层过滤会导致登录后当前模型在 chat 端点上必然 400。
+- 排除按能力类型分段精确匹配而非子串或白名单，否则既误伤近名字又误杀未来新增的 chat 模型；厂商错误文案漏了合法值，以实测为准。
+- 端点自己折叠 effort 方言的 provider 只做白名单校验，不在本地再折；本地词表会随模型家族漂移。
+- 能力位只按实测声明；key 可空、端口可配的 provider，其内置 base 是默认值而不是硬承诺。
+- 目录必须按厂商自报的协议字段过滤（type 加 api），不按 id 白名单；两样都缺才放行，否则会误杀 go／custom／种子目录。
+- 没跑通一次成功响应的能力位必须保持 false（没证据不声明，不是已知不支持）；不同网关面的凭证不通用，不得混用。
+- 需要会话头的网关，头解析必须同时按 provider 名与 api_base 匹配（env 直连路径 provider 恒为 None），否则这类用户每次请求都 400。
+- 头值要求进程级稳定但跨进程可能不同（模型构造点拿不到会话 id，且网关只要求对话内稳定、仅影响缓存亲和）。
+- 协议归属不按模型名猜，只认实测；目录不做静态过滤，限制写在文档而不是代码里。
+- 有效强度 = 会话覆盖 > 配置默认；设置后必须重建回合所用的模型实例，且设置只对后续回合生效（不打断进行中的回合）；配置默认与运行期覆盖不得互相写入对方所在层（会话覆盖不得写入 `config.toml`，`-p`/`--json` 不得覆写会话 meta）。
+- 能力检查只在一个地方判定（由 provider 级能力位与模型级 `supports_effort` 组合，且无法解析模型 id 时 fail-closed 不发字段），上层不得再写第二份判定；否则日志中记录的“已发送”与请求真实发送的字段就会不一致。
+- 把档位折叠成方言支持的取值只能发生在方言层，且 `Verbatim`（逐字透传）必须保持透传；给某个 provider 加档位映射不得改变其它 provider 的 wire 值，规范档位拼写只有一个来源。
+
+### 14.12 插件与资源
+
+- 插件 `apply` 期间 provide 的服务、注册的监听器、登记的 effect 清理全部挂到所属 fiber 的效果栈，并在卸载、依赖消失、`apply` 失败或 `shutdown()` 时按逆注册顺序撤销；否则停止某个插件后，它注册的监听器仍会响应事件，`waterfall` 仍会调用已卸载的拦截器。
+- 事件的分发模式和类型在首次注册时固定，`emit`、注册或经过 `waterfall` 时任何一处不匹配都报错而不静默放行；`waterfall` 分发使用快照游标，因此分发过程中发生注册或撤销不会影响正在进行的调用链。
+- 任何锁都不跨 `.await`，锁的获取顺序固定为 services→state→inertia 且不可反向；否则异步插件（如 `service_plugin`）会死锁。
+- 进程名额只有一个进程级进程池 `ProcessPool` 提供，所有派生入口共享它；若某处自建进程池或 reactor，`max_processes` 上限就会失效，并出现“池内已满而系统还能继续派生”的偏差。
+- 每个子进程的收尸权按类型唯一划分：同步通道和沙箱只读取池槽状态，不与 `ExitReactor` 争抢 `waitpid`；同一个 pidfd 只能有一个持有者，否则会出现 fd 被两个持有者重复 close 的 IO Safety abort，或同一事件被重复投递。
+- 名额按槽号记录占用，进程变成僵尸时立即归还名额，不等待管道 EOF 或句柄 drop；提交清理不能通过派生新进程（如临时启动 `sh`）完成，否则名额会以清理自身的形式泄漏、循环不可收敛。
+- 关闭沙箱态（`--no-default-features`）必须逐字节不变；沙箱化实现不得改变工具表与系统提示。
+- 权限配置（读写根、网络、凭据拒绝清单）在启动后不可变，`/cd` 与 `worktree` 参数只改变工作目录，不得重算或替换它；执行器只能由人执行的 `/sandbox` 替换，否则模型能自己扩大可写根。
+- 需要执行或解析文件时，不得在宿主进程里用特权 API 直接完成（文件类工具走受沙箱约束的子进程，宿主 git 禁 `fsmonitor`/hooks，不读仓内可被模型改写的指针文件来推导写根）；沙箱已开启但自身路径不可用时必须 fail-closed 拒绝，不得静默退回进程内直通。
+
+### 14.13 配置与提示词
+
+- 配置应只有单一来源：`~/.yushan/config.toml`（0600）加运行态 `state.toml`，不得再新增环境变量作为配置通道；否则两套配置来源会再次漂移，使 `--config` 直连的测试或沙箱环境失效。
+- 配置写入要么完整原子写盘，要么内存也不变（写盘失败不得先改内存）；编辑单个键时必须保留注释与未知段——配置文件同时是面向人的文档格式。
+- 启动路径全部从配置目录派生，默认启动不得产生任何写盘（含 `init` 模板不得隐式生成）；否则只读或临时环境下就会被首次启动污染 `~/.yushan`。
+- 提示词的结构（段序、`slot`、`Gate`、`Scope`、工具表元数与顺序）是缓存前缀契约，只能改文本、不能改结构；否则会在提示词侧自伤前缀缓存命中。
+- 面向人的输出与面向模型的文本有不同体裁要求：给人看的答复禁止 `path:line` 引用、代码块与引用块；而给父模型消费的探索回报格式保留 `path:line — fact`；错误消息与日志这类会被当作数据消费的文本也不得按格式风格规则改写。
+- 渠道渲染能力决定输出体裁（微信不渲染 markdown，任何符号都原样显示，故在渠道段直接禁止 markdown 语法）；这类约束写进提示词而非在 TUI 层清洗。
+
+### 14.14 节奏控制（插话 / 重复 / 提醒）
+
+- 工具只能查看队列状态（探针），不得 `take()` 用户插话（即不把用户插话取走），`Steer` 仍必须由轮边界取走并写进会话；探针是纯读且只对 `Steer` 生效，因为 `Compact`/`Deferred`/`Abort` 各有自己的通路。
+- `Abort` 优先于 `Steer`，同时入队时必须按中止处理；子 agent 的 `Steer` 探针只看自己那一份，不透传父（与 `is_aborted` 的“自己或父”刻意不同）。
+- 因插话而被截断的工具结果 `is_error = false`，模型不得把它当作可重试错误；`/compact` 仍等待工具自然结束。
+- 工具与子 agent 不消费队列，`Steer` 只能由轮边界取走。`Compact` 仍等待工具自然结束，除 `Abort` 外没有别的路径能缩短正在执行的工作。
+- 库面对该机制的默认值是关闭（0），由 app 侧显式给阈值；因此既有调用方的行为逐字节不变，未显式开启的宿主不会静默改变循环行为。
+- 命中后跳过工具执行，但仍要给每个 `ToolUse` 产出配对的 `ToolResult`（按 `tool_call_id` 配对不可放宽）；若丢掉配对，就会破坏消息协议不变量，而跳过不应消耗工具超时或产生副作用。
+- 同一连串重复只提醒一次，遇到签名变化、空批或截断批必须显式重置状态；空批这一路尤其要在接线层重置，否则中间夹一轮没有工具调用时，隔轮的同形调用会被拼成一串并错误跳过。
+- 提醒通道是共享的、每轮至多注入一条，优先级为 `final_report > repeat > narration > A4 > A6`，未选中的标志保留到下一轮；提醒只注入本轮请求、不写入会话、不改 system/tools。
+- 上限阈值（有效窗口、软提醒）必须在父与子之间取 `min` 生效值，子 agent 不得绕过父级封顶；并且 `0` 表示关闭，判定时必须用 `> 0` 短路，否则 `0 >= 0` 恒真。
+- 提示词方向反转：探索鼓励用一条聚合命令（因此删除逐工具禁令），写入仍坚持结构化工具但允许拆开；理由在于轮数而非工具执行时间是墙钟与 token 的共同放大因素。同时，度量文本与结构化字段必须来自同一数据源，未上报缓存的轮不得伪造成 0% 命中。
+
+### 14.15 子 agent 续跑与只读探索
+
+- 等待判据必须放在进程级，不能放在每回合新建的 runner 里。否则上一回合派发、本回合仍在跑的子 agent 会被看漏，父回合提前收场。计数必须有出口（RAII 式自减），漏掉一条退出路径的减计数，父回合就会一直等到上限。
+- 唤醒必须可以延迟补发，不能只在有 waiter 时投递通知；消费端大部分时间阻塞在别的等待上，若唤醒落空，“结果已返回”就会永久滞留到下一次结果（也可能永远不来）。
+- 超时后不得代替用户再发起一次模型调用，但必须通知用户结果已返回（告知不等于代劳）；合成消息若落盘，会被 `/resume` 回放成用户行。
+- 只读子 agent 的预算必须是硬性限制且两者任一先到即收卷（轮数、墙钟），并给软提醒与父级取 `min` 语义（父值更低听父的，`0` 保持关闭）；否则子 agent 会跑成无界探索。
+- 预算到点不得直接切断，而是注入一次性收卷指令、再跑一轮；收卷轮必须保留原工具表（工具表在请求最前，一旦改变会使几十万 token 前缀失效并按全价重算），因此只给一次宽限轮，无论产出什么都强制收场。
+- 回报契约要容忍“成果落在工具结果里”这一常态，交付回退到最后一条含正文的 assistant 消息、再退到最后一条工具结果；否则撞到上限时父 agent 只拿到第一句开场白。
+- 复盘回合必须与父回合使用相同的 system prompt 字节、相同的工具表、相同的模型，才能命中前缀缓存；工具权限只限运行期（保留工具表，非白名单工具返回错误而不裁剪），一次裁剪会毁掉前缀缓存并使父工具的可用工具表不再是同构前缀。
+- 复盘结果不得回灌主会话或写进会话文件；必须由触发它的回合决定何时学习：取消或失败的回合不推进计数，本回合模型自己写过就清零，显式入口绕过计数但不绕过开关、历史占比与模型存在性这些守卫。
+- 画像与记忆各自有独立配额和独立可见性（画像为空时系统提示逐字节不变），写入作用域（scope）必填且落点唯一、默认指向用户层；否则个人偏好与本仓库事实混在一起，会进入 git 或污染别人的提示词。
+
+### 14.16 流程与渠道
+
+- `worktree` 只能换 cwd，不能换写根或沙箱策略；写根在启动时已定死，树本就位于写根内，否则同一棵树会拿到两份互相冲突的沙箱边界。
+- 错误出口必须分层：非法树名返回硬 `InvalidInput`（零副作用，在建树前校验）；树已创建但分支不对时返回 `is_error` 结果交给模型自纠。两者都映射成硬错会让模型失去自恢复路径。
+- 合入是没有强制拦截的“把手”（`pr-merge` 带 `disable-model-invocation`，不进系统提示的 skill 目录段），模型不能自行发起合入；强制拦截属于 `ApprovalHandler` 的职责，不在本层。
+- 重扫必须发生在回合边界，并且早于 skill 展开与 turn-boundary 注入；同时“先 build 成功、再 swap 快照”，否则 await 窗口会暴露“新快照 + 旧 agent”的半换状态。
+- 约定文件预算超限时整份跳过，绝不能截断；从 cwd 向远处分配额度，近者先拿，同内容副本只计一份。截断会让半个 `AGENTS.md` 被当成完整约束执行。
+- 16 KiB 是机制常量，不进 `config.toml`；诊断只走 `Outbound::Output`，不进提示词。这类上限若由用户配置，就失去工具性上限的语义。
+- 平台差异必须集中在单一契约点（shell / 进程组 / paths），不允许第二处硬编码 `sh`；同时 unix 侧工具描述逐字不变，前缀指纹锚按平台分两份。否则，同一份指纹期望值不可能在两个平台都正确。
+- `sandbox_applicable()` 在接入真实探测前仍恒为 `false`，不能因为库 API 存在就宣称沙箱可用（fail-closed）；未实现项宁可显式缺席。
+- 改 DACL 必须先用 `GetNamedSecurityInfoW` 读出旧 DACL 合并再写回，并在 `Drop` 时逐条撤销；`OldAcl` 传 null 会抹掉用户、SYSTEM 的 ACE，导致工作区再也进不去。
+- 每条出站消息必须带唯一 `client_id`。缺它时服务端静默去重，HTTP 仍返回 200 且日志报成功，因此不能把“HTTP 成功”当作“消息已送达”的证据。
+- `/stop` 必须在抢用户串行锁之前直接旁路，否则会被排在当前回合之后，等于失效。
+- 通道是单实例（`run` 独占锁；`status` 与 `allow` 不抢锁，读侧靠原子写保证安全），并把身份与安全边界交给上层：argv 恒带 `--no-sandbox`，`/cd` 不做路径限制；因此，能给 ClawBot 发消息就等于能驱动本机 agent。要沙箱就别走这条通道。
+
+## 15. 总结
+

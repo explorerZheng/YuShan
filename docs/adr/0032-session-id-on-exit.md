@@ -52,6 +52,5 @@ accepted（2026-10-10）
 ## 参考
 
 - 会话落盘与恢复：[`0026-session-default-new-and-resume.md`](0026-session-default-new-and-resume.md)、
-  [`docs/design-final/session-default-new.md`](../design-final/session-default-new.md)
 - 输出与诊断三分：[`docs/architecture.md`](../architecture.md) §13
-- TUI 微决策表：[`docs/design-final/coding-agent-tui.md`](../design-final/coding-agent-tui.md) §8.2 M18
+- TUI 微决策表： §8.2 M18

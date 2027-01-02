@@ -45,12 +45,20 @@ Agent 会代表用户频繁执行 shell 命令、修改文件、运行构建。�
 | Linux 3.5 – 5.12 | ⚠️ 部分可用 | seccomp（无 Landlock 文件系统限制） |
 | macOS | ✅ 已在 27.0.1 / arm64 实测 | Seatbelt（SBPL + `sandbox-exec`） |
 | Windows | ✅ 已在 x86_64-pc-windows-msvc 实测 | AppContainer（文件系统 ACL）+ Job Object（进程树） |
+<<<<<<< HEAD
+=======
+
+> Windows 后端的已知缺口：无凭据拒绝清单（`WindowsConfig.credential_paths` 有字段但不生效）、
+> 无按端口控网、`sandbox_applicable()` 在 Windows 上仍恒 `false`、`--windows-*` 只有库 API、
+> 无平台互斥检查。台账见 `docs/TODO.md`「Windows 适配」。
+>>>>>>> upstream/master
 
 > Seatbelt / `sandbox-exec` 自 macOS 10.5 起就存在，但本项目**仅在 27.0.1 / arm64 上实测过**；
 > 更旧版本未验证，不在此承诺。
 
 两个后端的配置面**双向互斥**，误用会硬错误而不是静默忽略：macOS 上 `--landlock` / `--unshare-*` /
 `--seccomp-*` / `--cap-*` / `--bind` 均报错并提示改用 `--mac-*`；Linux 上 `--mac-*` 报错并提示改用 `--landlock`。
+Windows 上目前**无对应 CLI flag**（配置面只有库 API），也没有加互斥检查——平台专属旗标会被静默忽略。
 
 ### macOS 快速上手
 
@@ -251,7 +259,6 @@ ys-seabox run --mac-preset workspace-write -- cargo build
 | `--mac-no-tmp-writable` | TMPDIR 不可写（默认在预设下可写） |
 
 > 不指定任何 `--mac-*` 且无预设 ⇒ **不施加 Seatbelt**（保留 `ps` 等 setuid 工具能力）。
-> 详见 [`docs/macos-sandbox.md`](docs/macos-sandbox.md)。
 
 **其他**
 
@@ -380,7 +387,6 @@ cargo test -- --nocapture           # 显示 stdout
 | 3 | macOS 支持（Seatbelt） | ✅ 已完成 |
 | 4 | CodeWhale 集成 + HTTP API | 💡 计划中（HTTP API 经调研后暂缓，倾向本地 helper / Crate API 接入） |
 
-详见 [docs/development-phases.md](docs/development-phases.md)。
 
 ## 已知限制
 

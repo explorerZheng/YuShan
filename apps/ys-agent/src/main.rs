@@ -10,6 +10,7 @@ mod debug_log;
 mod detach;
 mod goal;
 mod goal_state;
+mod fsop;
 mod help;
 mod init;
 mod logging;
@@ -115,6 +116,12 @@ enum Mode {
     Version,
     /// `init`：生成 / 补齐 `config.toml`（只补缺失键，不覆盖已有值）；默认启动流程**不**执行。
     Init,
+    /// 隐藏子命令 `__fsop`：受沙箱约束的文件操作执行者（参数见 `ys_tools_basic::fsop` 模块头）。
+    FsOp(Vec<String>),
+    /// `session [list]`：只读列出会话（id + 标题），不建 runtime、不读凭证。
+    SessionList,
+    /// `session` 子命令帮助：`session --help` / `-h` / `help`。
+    SessionHelp,
 }
 
 /// 启动期会话形态。
@@ -446,6 +453,19 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     };
 
     match first {
+        // 隐藏子命令：参数原样交给 `fsop::run`（不做任何 flag 解析），不读配置、不建 runtime。
+        "__fsop" => Ok(Args {
+            mode: Mode::FsOp(rest[1..].to_vec()),
+            stats: false,
+            debug: false,
+            resume: Resume::New,
+            agent: None,
+            no_sandbox: false,
+            config: head.config.clone(),
+            channel: None,
+            model: None,
+            worktree: None,
+        }),
         "help" | "--help" | "-h" => Ok(Args {
             mode: Mode::Help,
             stats: false,
@@ -471,6 +491,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             worktree: None,
         }),
         "init" => parse_init_args(&rest[1..], &head),
+        "session" | "s" => parse_session_args(&rest[1..], &head),
         "-p" => parse_task_args(&rest[1..], false, &head),
         "--json" | "-j" => parse_task_args(&rest[1..], true, &head),
         "worktree" | "wt" => {
@@ -503,7 +524,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         }),
         // 未知参数（含未知 flag 与裸词）：无子命令时不静默降级成交互式。
         other => Err(format!(
-            "未知参数：{other}（可用：-p <任务> | -j <任务> | [worktree …] | init | help；公共 flag：{names}）",
+            "未知参数：{other}（可用：-p <任务> | -j <任务> | [worktree|wt …] | session|s [list] | init | help；公共 flag：{names}）",
             names = flag_names()
         )),
     }
@@ -540,6 +561,48 @@ fn parse_init_args(rest: &[String], head: &Flags) -> Result<Args, String> {
     };
     merge_flags(&mut args, head, tail);
     Ok(args)
+}
+
+/// `session` 子命令：`session [list]` 只读列会话；短名 `s` 是纯别名，公共 flag 可放在动词前后。
+fn parse_session_args(rest: &[String], head: &Flags) -> Result<Args, String> {
+    let (pre, leftover) = scan_flags(rest, true)?;
+    let mut words = leftover.iter().map(String::as_str);
+    let verb = match words.next() {
+        None => "list",
+        Some(s) if is_help_token(s) => return Ok(session_help_args()),
+        Some("list") => "list",
+        Some(other) => {
+            return Err(format!("未知的 session 动词：{other}（可用：list | help）"));
+        }
+    };
+    // 动词之后仍可跟公共 flag（`session list --config <path>`），与 `init` 同权。
+    let (post, leftover) = scan_flags(leftover.get(1..).unwrap_or(&[]), true)?;
+    if let Some(extra) = leftover.first() {
+        if is_help_token(extra.as_str()) {
+            return Ok(session_help_args());
+        }
+        return Err(format!(
+            "session {verb} 不接受参数：{extra}（可用：session [list]）"
+        ));
+    }
+    if pre.stats || post.stats {
+        return Err(STATS_ONLY_PRINT.into());
+    }
+    let mut args = Args {
+        mode: Mode::SessionList,
+        ..new_interactive()
+    };
+    merge_flags(&mut args, head, pre);
+    merge_flags(&mut args, head, post);
+    Ok(args)
+}
+
+/// `session` 帮助早退参数（不读凭证、不扫目录）。
+fn session_help_args() -> Args {
+    Args {
+        mode: Mode::SessionHelp,
+        ..new_interactive()
+    }
 }
 
 /// 默认的交互式 [`Args`]（无 worktree 子命令）。
@@ -1198,6 +1261,13 @@ pub(crate) fn emit_run_start(
 ) {
     let fields = run_start_fields(config, session_path, tools);
     debug_record(sink, session_id, "run_start", None, None, fields);
+}
+
+/// `empty_output`：回合以无可见产出收场 —— 靠它区分「模型只想不说」与「端点退化」；不记它就只能猜。
+pub(crate) fn record_empty_output(sink: &mut DebugSink, session_id: &str, turn: u32, rounds: u32) {
+    let mut fields = Map::new();
+    fields.insert("rounds".into(), json!(rounds));
+    debug_record(sink, session_id, "empty_output", Some(turn), None, fields);
 }
 
 /// `turn_start`：输入规模与回合预算。
@@ -2333,11 +2403,18 @@ fn follow_up_input(
     todo_store: &ys_tools_todo::TodoStore,
     last_injected_rev: &mut Option<u64>,
     session: &[ys_core::Message],
+    empty_output: bool,
 ) -> AgentInput {
     AgentInput::new(ys_core::Message {
         role: ys_core::Role::Harness,
         content: vec![ys_core::ContentBlock::Text {
-            text: crate::todo_inject::follow_up_text(todo_store, last_injected_rev, session, None),
+            text: crate::todo_inject::follow_up_text(
+                todo_store,
+                last_injected_rev,
+                session,
+                None,
+                empty_output,
+            ),
         }],
     })
 }
@@ -2398,10 +2475,16 @@ fn next_follow_up_input(
     todo_store: &ys_tools_todo::TodoStore,
     last_injected_rev: &mut Option<u64>,
     session: &[ys_core::Message],
+    outcome: &Result<RunResult, LoopError>,
 ) -> AgentInput {
     state.used = state.used.saturating_add(1);
     *turn = turn.saturating_add(1);
-    follow_up_input(todo_store, last_injected_rev, session)
+    follow_up_input(
+        todo_store,
+        last_injected_rev,
+        session,
+        crate::turn_advance::was_empty(outcome),
+    )
 }
 
 /// 跨回合推进到停：`-p` / `--json` 都不接收卷回合，故 `Stop` 与 `FinalReport` 同处理。
@@ -2422,10 +2505,10 @@ struct FollowUpCtx {
 }
 
 impl FollowUpCtx {
-    fn new(config: &config::Config) -> Self {
+    async fn new(config: &config::Config) -> Self {
         let enabled = config.follow_up_on_commit();
         let workspace = enabled.then(|| config.cwd.clone());
-        let head_before = crate::post_turn::git_head(workspace.as_deref());
+        let head_before = crate::post_turn::git_head_async(workspace.clone()).await;
         Self {
             enabled,
             workspace,
@@ -2450,6 +2533,11 @@ fn record_turn_debug(
         // `Cancelled` ⇒ 补 `observed`：`enqueued` 说明 Abort 已投递，`observed` 说明回合确实看到了它。
         if matches!(run_result, Ok(r) if r.stop_reason == StopReason::Cancelled) {
             record_boundary(sink, session_id, Some(turn), "observed", "abort", None);
+        }
+        // 空产出单独记一条：`turn_end` 里只有轮数，分不清是模型只想不说还是端点退化。
+        if matches!(run_result, Ok(r) if r.stop_reason == StopReason::NoOutput) {
+            let rounds = run_result.as_ref().map(|r| r.rounds).unwrap_or(observed_rounds);
+            record_empty_output(sink, session_id, turn, rounds);
         }
         record_turn_end(
             sink,
@@ -2479,7 +2567,7 @@ async fn advance_after_turn_step(
     outcome: &Result<RunResult, LoopError>,
     parked: bool,
 ) -> crate::turn_advance::Advance {
-    let head_after = crate::post_turn::git_head(follow.workspace.as_deref());
+    let head_after = crate::post_turn::git_head_async(follow.workspace.clone()).await;
     advance_after_turn(
         wiring,
         todo_store,
@@ -2548,7 +2636,7 @@ async fn run_print_mode(
 ) -> Result<RunResult, Box<dyn std::error::Error>> {
     ensure_configured(wiring, debug.as_deref_mut())?;
 
-    let follow = FollowUpCtx::new(config);
+    let follow = FollowUpCtx::new(config).await;
     let mut advance_state = crate::turn_advance::AdvanceState::new();
     let mut last_injected_rev = None;
     // 回合号从 1 起逐轮递增：`Envelope.turn` 与 debug 的 `turn=` 都取它，多回合链里两个回合的事件必须可区分。
@@ -2633,6 +2721,7 @@ async fn run_print_mode(
             todo_store,
             &mut last_injected_rev,
             wiring.session_messages(),
+            &outcome,
         );
     }
 }
@@ -2660,7 +2749,7 @@ async fn run_json_mode(
     ensure_configured(wiring, debug.as_deref_mut())?;
     emit_session_line(wiring.session_path());
 
-    let follow = FollowUpCtx::new(config);
+    let follow = FollowUpCtx::new(config).await;
     let mut advance_state = crate::turn_advance::AdvanceState::new();
     let mut last_injected_rev = None;
     let mut turn: u32 = 1;
@@ -2744,6 +2833,7 @@ async fn run_json_mode(
             todo_store,
             &mut last_injected_rev,
             wiring.session_messages(),
+            &outcome,
         );
     }
 }
@@ -3561,6 +3651,7 @@ fn build_factory(
         ys_tools_todo::TodoStore::open(if interactive { resume_path } else { None }),
         memory.clone(),
         roles,
+        config.process_pool_limit(),
     );
     let factory = match backgrounds {
         Some(context) => factory.with_backgrounds(context.clone()),
@@ -3594,6 +3685,11 @@ fn print_early_mode(mode: &Mode, config: Option<&Path>) {
             println!("{}", help::subcommand_help_text("init"));
             exit_with_debug(&mut None, 0);
         }
+        Mode::SessionHelp => {
+            println!("{}", help::subcommand_help_text("session"));
+            exit_with_debug(&mut None, 0);
+        }
+        Mode::SessionList => run_session_list(&resolve_early_paths(config)),
         Mode::Version => {
             println!(
                 "{}",
@@ -3614,8 +3710,42 @@ fn print_early_mode(mode: &Mode, config: Option<&Path>) {
                 }
             }
         }
+        Mode::FsOp(args) => crate::fsop::run(args),
         _ => {}
     }
+}
+
+/// 早退路径的落点解析：`--config` 派生 → 旧 json 迁移 → `[paths]` 覆盖（与启动期同一套口径，但不建日志槽 / state）。
+fn resolve_early_paths(config: Option<&Path>) -> ys_config::ConfigPaths {
+    let mut paths = ys_config::ConfigPaths::resolve(config);
+    for note in ys_config::ensure_migrated(&paths) {
+        eprintln!("{note}");
+    }
+    let raw = std::fs::read_to_string(&paths.config).unwrap_or_default();
+    match ys_config::ConfigDocument::parse(&raw) {
+        Ok(doc) => paths.apply_overrides(&doc),
+        // 坏配置不静默：说清退路，再按未覆盖的默认落点继续。
+        Err(e) if paths.config.is_file() => {
+            eprintln!("忽略 [paths] 覆盖（{} 解析失败：{e}）", paths.config.display());
+        }
+        Err(_) => {}
+    }
+    paths
+}
+
+/// `session [list]` 早退：清单走 stdout（`<id>\t<标题>`，mtime 倒序）、说明走 stderr。
+fn run_session_list(paths: &ys_config::ConfigPaths) -> ! {
+    let dir = paths.sessions.as_path();
+    let entries = sessions::list(dir);
+    eprintln!("会话目录：{}", dir.display());
+    if entries.is_empty() {
+        eprintln!("没有会话");
+        exit_with_debug(&mut None, 0);
+    }
+    for entry in entries {
+        println!("{}\t{}", entry.id, entry.title);
+    }
+    exit_with_debug(&mut None, 0);
 }
 
 /// `init` 的结果人话：路径 + 做了什么（写盘之外都走 stdout，失败走 stderr）。
@@ -3933,6 +4063,32 @@ fn fold_plugins(
     ))?)
 }
 
+/// 后台命令上下文：注册表建一次随工厂冻结、随接线器共享，与唯一名额池同生命周期。
+fn assemble_backgrounds(interactive: bool, bg_root: &Path) -> Option<BackgroundContext> {
+    if !interactive {
+        return None;
+    }
+    // 池已在装配期按 `[runtime].max_processes` 定死（`assemble_startup` 先建）；这里只能取同一把，不得再传上限。
+    let pool = crate::post_turn::process_pool(ys_tools_basic::process_pool::DEFAULT_MAX_PROCESSES);
+    let reactor = crate::post_turn::process_reactor();
+    let tasks = std::sync::Arc::new(BackgroundTasks::with_process_pool(
+        bg_root.to_path_buf(),
+        BgLimits::default(),
+        Some(Arc::clone(&pool)),
+        reactor,
+    ));
+    // 完成正文的渲染回调（进程级装一次）：未装载时清扫不投递（回 `Pending`）。
+    tasks.set_completion_renderer(ys_tools_basic::render_completion);
+    let context = BackgroundContext::new(
+        tasks,
+        // 初值只是占位 —— 真正的会话 id 由接线器挂载上下文时写入（工具运行时读槽）。
+        SessionSlot::new("startup"),
+    );
+    // 进程级单例：退出路径也要用它清理（退出原语不跑析构）。
+    let _ = BACKGROUNDS.set(context.clone());
+    Some(context)
+}
+
 /// 装配工厂与 agent（工具表 / `working_dir` / system prompt 三者同源于 `workspace`），并汇总启动期提示。
 #[allow(clippy::too_many_arguments)]
 fn assemble_startup(
@@ -3968,25 +4124,11 @@ fn assemble_startup(
     // 产物目录清理：只清 Primary 档的超龄文件（`[paths].subagents` 显式指定则只写不删）。
     subagents_dir.sweep_old();
 
-    // 后台命令上下文：注册表建一次随工厂冻结、随接线器共享，会话 id 住共享槽（工具表是建表期产物，id 只能运行时读）。
-    let bg_root = paths.bg.clone();
-    let backgrounds = if interactive {
-        let tasks = std::sync::Arc::new(BackgroundTasks::new(bg_root.clone(), BgLimits::default()));
-        // 完成正文的渲染回调（进程级装一次）：未装载时清扫不投递（回 `Pending`）。
-        tasks.set_completion_renderer(ys_tools_basic::render_completion);
-        let context = BackgroundContext::new(
-            tasks,
-            // 初值只是占位 —— 真正的会话 id 由接线器挂载上下文时写入（工具运行时读槽）。
-            SessionSlot::new("startup"),
-        );
-        // 进程级单例：退出路径也要用它清理（退出原语不跑析构）。
-        let _ = BACKGROUNDS.set(context.clone());
-        Some(context)
-    } else {
-        None
-    };
+    // 唯一名额池在启动期定死；宿主旁路（git / worktree / ulimit 探测）与 Exec 共用这一把。
+    crate::post_turn::process_pool(config.process_pool_limit());
+    let backgrounds = assemble_backgrounds(interactive, &paths.bg);
     // 落盘目录清理：只删超龄文件（默认档可能被同机并行的另一实例共用），与是否挂载无关。
-    sweep_bg_root(&bg_root, BG_MAX_AGE);
+    sweep_bg_root(&paths.bg, BG_MAX_AGE);
 
     let (factory, memory) = build_factory(
         config,
@@ -4079,7 +4221,6 @@ fn init_startup_paths_and_config(
             logging::LogDirSource::Default
         },
     );
-    worktree::set_worktrees_root(paths.worktrees.clone());
     // 画像落点随 `--config` 派生（与其它落点同源）；未设 `--config` 时它也是 `~/.yushan/USER.md`。
     config::set_user_profile_path(paths.user_profile.clone());
     let channel = config::normalize_channel(args.channel.as_deref());
@@ -4104,7 +4245,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     print_early_mode(&args.mode, args.config.as_deref());
 
+    // 登记本可执行文件：文件类工具的 `__fsop` 子进程就是它。拿不到自身路径 ⇒ 沙箱下文件工具 fail-closed。
+    match std::env::current_exe() {
+        Ok(exe) => crate::fsop::install_exe(exe),
+        Err(_) => crate::fsop::mark_unresolved(),
+    }
+
     let (paths, channel, mut config) = init_startup_paths_and_config(&args)?;
+    // 唯一名额池必须在这里定死（而不是在 `assemble_startup`）：更早的 `apply_worktree_cmd` 会派生 git，它也取名额，谁先调到谁定上限。
+    let _ = crate::post_turn::process_pool(config.process_pool_limit());
 
     // 共享工作区（进程启动目录）：必须在 `attach` 改写 `config.cwd` 之前捕获 —— 会话内切回「无工作区记录」的会话时只能用它。
     let shared_workspace = config.cwd.clone();
@@ -4268,11 +4417,13 @@ fn dispatch_mode(
             )?;
         }
         // `main` 在 `parse_args` 之后立即打印并退出，不应到达此处。
-        Mode::Help | Mode::WorktreeHelp | Mode::InitHelp => {
+        Mode::Help | Mode::WorktreeHelp | Mode::InitHelp | Mode::SessionHelp => {
             unreachable!("Help 已由 main 提前处理，不应到达此处")
         }
+        Mode::SessionList => unreachable!("SessionList 已由 main 提前处理，不应到达此处"),
         Mode::Version => unreachable!("Version 已由 main 提前处理，不应到达此处"),
         Mode::Init => unreachable!("Init 已由 main 提前处理，不应到达此处"),
+        Mode::FsOp(_) => unreachable!("FsOp 已由 main 提前处理，不应到达此处"),
     }
     Ok(())
 }
@@ -4684,6 +4835,27 @@ mod tests {
         assert_eq!(
             parse_args(&s(&["--debug", "--version"])).unwrap().mode,
             Mode::Version
+        );
+    }
+
+    /// 隐藏子命令 `__fsop`：参数原样进 `Mode::FsOp`，不被 flag 扫描或子命令解析吃掉。
+    #[test]
+    fn parse_fsop_subcommand_keeps_its_argv() {
+        let args = parse_args(&s(&["__fsop", "read", "/abs/a.txt"])).unwrap();
+        assert_eq!(
+            args.mode,
+            Mode::FsOp(vec!["read".into(), "/abs/a.txt".into()])
+        );
+        // 参数里带 `-` 开头的东西也不得被当成 flag。
+        let args = parse_args(&s(&["__fsop", "head", "/abs/a.txt", "-1"])).unwrap();
+        assert_eq!(
+            args.mode,
+            Mode::FsOp(vec!["head".into(), "/abs/a.txt".into(), "-1".into()])
+        );
+        // 非首位置不得当成子命令（`-p` 的任务文本可以包含它）。
+        assert_eq!(
+            parse_args(&s(&["-p", "__fsop read"])).unwrap().mode,
+            Mode::Print("__fsop read".into())
         );
     }
 
@@ -5500,6 +5672,34 @@ mod tests {
         assert!(parse_args(&s(&["wt", "rm"])).is_err());
         let err = parse_args(&s(&["wt", "c", "--nope"])).unwrap_err();
         assert!(err.contains("worktree create"), "应只呈现规范动词：{err}");
+    }
+
+    /// `s` 是纯别名：`ys-agent s` / `s list` / `s --help` 与长形态逐字段一致；`-s` 仍归 `--stats`。
+    #[test]
+    fn parse_session_short_alias_matches_long_forms() {
+        let pairs: &[(&[&str], &[&str])] = &[
+            (&["s"], &["session"]),
+            (&["s", "list"], &["session", "list"]),
+            (
+                &["s", "list", "--config", "/x/c.toml"],
+                &["session", "list", "-c", "/x/c.toml"],
+            ),
+            (&["s", "--help"], &["session", "--help"]),
+            (&["s", "list", "-h"], &["session", "list", "--help"]),
+        ];
+        for (alias, long) in pairs {
+            assert_eq!(
+                parse_args(&s(alias)).unwrap(),
+                parse_args(&s(long)).unwrap(),
+                "别名 {alias:?} 与长形态 {long:?} 不等价"
+            );
+        }
+        // 短名不得吃掉未知动词 / 多余参数。
+        assert!(parse_args(&s(&["s", "explode"])).is_err());
+        assert!(parse_args(&s(&["s", "list", "extra"])).is_err());
+        // `-s`（带横哨）仍是 `--stats`，与裸词 `s` 不冲突。
+        let err = parse_args(&s(&["-s"])).unwrap_err();
+        assert!(err.contains("-p / -j"), "-s 仍归 --stats：{err}");
     }
 
     /// N2：报错文案里的 flag 清单由表生成（改表即改文案，不会自相矛盾）。
@@ -8609,5 +8809,63 @@ mod tests {
 
         let _on = debug_log::DebugConfigGuard::set(true, debug_log::ArgsMode::Head);
         assert!(debug_log::debug_enabled(false), "配置为开时应开");
+    }
+
+    /// `-p` / `--json` 侧的追问输入真的看 `outcome`；变异：把 `was_empty(outcome)` 改成 `false` ⇒ 本用例红。
+    #[test]
+    fn print_side_follow_up_input_uses_empty_output_wording() {
+        let store = ys_tools_todo::TodoStore::open(None);
+        store
+            .apply(vec![ys_tools_todo::TodoItem::new(
+                "跑测试",
+                ys_tools_todo::TodoStatus::Pending,
+            )])
+            .unwrap();
+
+        let run = |stop: StopReason| -> Result<RunResult, LoopError> {
+            Ok(RunResult {
+                stop_reason: stop,
+                usage: Usage::default(),
+                cache_reading: None,
+                compaction_usage: Usage::default(),
+                rounds: 1,
+                final_message: None,
+            })
+        };
+
+        let empty = run(StopReason::NoOutput);
+        let mut state = crate::turn_advance::AdvanceState::new();
+        let mut turn = 1;
+        let mut rev = None;
+        let input = next_follow_up_input(&mut state, &mut turn, &store, &mut rev, &[], &empty);
+        let text = first_text(&input);
+        assert!(
+            text.starts_with(crate::todo_inject::EMPTY_OUTPUT_PREFIX),
+            "空产出后的追问必须带空产出话术：{text}"
+        );
+
+        let done = run(StopReason::Completed);
+        let mut state = crate::turn_advance::AdvanceState::new();
+        let mut turn = 1;
+        let mut rev = None;
+        let input = next_follow_up_input(&mut state, &mut turn, &store, &mut rev, &[], &done);
+        let text = first_text(&input);
+        assert!(
+            !text.contains(crate::todo_inject::EMPTY_OUTPUT_PREFIX),
+            "正常收场的追问不得带空产出话术：{text}"
+        );
+    }
+
+    /// 取一条 `AgentInput` 里的第一段正文（测试断言用）。
+    fn first_text(input: &AgentInput) -> String {
+        input
+            .message
+            .content
+            .iter()
+            .find_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
     }
 }

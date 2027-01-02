@@ -560,8 +560,13 @@ async fn handle_subagent_returned(st: &mut AppState) -> Result<AfterWake, AppLoo
     }
     // 占位输入**不是**用户说的话 ⇒ `Role::Harness`；真正的内容是随后经 `Boundary::Deferred` 注入的那几条结果。
     let message = subagent_placeholder();
-    // 自动回合之后不再追问（追问只在用户发言后发生）；返回值有意丢弃。
-    let _ = st.run_chain(message, None).await?;
+    // HEAD 基准必须在回合**之前**取，否则本回合自己的提交会漏掉。
+    let (enabled, workspace) = st.follow_up_anchor_basis();
+    let anchor = (enabled, workspace.clone(), crate::post_turn::git_head_async(workspace).await);
+    let outcome = st.run_chain(message, None).await?;
+    // 自动回合也要过追问判据：清单还有未完成项就得接着推进，不等用户开口。
+    let lines = st.drive_auto_turn_follow_ups(outcome, anchor).await?;
+    st.emit_lines(lines).await?;
     // 本臂 `continue`，走不到循环尾部那次刷新，故回合收场后在此刷一次视图。
     let loop_view = st.loop_state.as_ref().map(|s| s.view(false));
     st.push_view(loop_view).await?;
@@ -579,8 +584,12 @@ async fn handle_background_returned(st: &mut AppState) -> Result<AfterWake, AppL
     }
     // 占位输入**不是**用户说的话 ⇒ `Role::Harness`；真正的内容是随后经 `Boundary::Deferred` 注入的那几条结果。
     let message = background_placeholder();
-    // 返回值（`TurnOutcome`）**有意丢弃**，理由同 `Wake::SubagentReturned`。
-    let _ = st.run_chain(message, None).await?;
+    let (enabled, workspace) = st.follow_up_anchor_basis();
+    let anchor = (enabled, workspace.clone(), crate::post_turn::git_head_async(workspace).await);
+    let outcome = st.run_chain(message, None).await?;
+    // 与子 agent 自动回合同规：收尾后过一遍追问判据。
+    let lines = st.drive_auto_turn_follow_ups(outcome, anchor).await?;
+    st.emit_lines(lines).await?;
     // 本臂 `continue`，走不到循环尾部那次刷新 —— 否则状态行会停在自动回合**之前**的读数上。
     let loop_view = st.loop_state.as_ref().map(|s| s.view(false));
     st.push_view(loop_view).await?;
@@ -801,7 +810,7 @@ impl AppState {
         // 回合**前**记 HEAD，取点用 `config.cwd`（回合真正的工作目录）而非 `worktree.get()`：后者在共享工作区下是 `None`（绝大多数启动形态）⇒ 用它会让本功能静默永不生效；开关关时**不 spawn 两次 git**。
         let enabled = self.config.follow_up_on_commit();
         let workspace = enabled.then(|| self.config.cwd.clone());
-        let head_before = crate::post_turn::git_head(workspace.as_deref());
+        let head_before = crate::post_turn::git_head_async(workspace.clone()).await;
         // 本回合的起始下标：写后清零只看**本回合新增**的消息（扫整条会话会永久静音）。
         let turn_start_len = self.wiring.session_messages().len();
         let outcome = self.run_chain(message, raw_user_text).await?;
@@ -821,6 +830,48 @@ impl AppState {
         // 自学习回路：回合结束后跑一次复盘（判据不满足则只推进计数、不发任何输出）。
         lines.extend(self.run_reflect_after_turn(summary, explicit, turn_start_len).await?);
         Ok(RequestEffects::lines(lines))
+    }
+
+    /// 自动回合的追问基准：`(开关, 工作区, 回合前的 HEAD)`；开关关时后两项全 `None`，不 spawn git。
+    fn follow_up_anchor_basis(&self) -> (bool, Option<PathBuf>) {
+        let enabled = self.config.follow_up_on_commit();
+        (enabled, enabled.then(|| self.config.cwd.clone()))
+    }
+
+    /// 自动回合（子 agent / 后台命令结果）收尾后走**同一份**追问判据：清单还有未完成项就继续推进，不等用户开口。
+    async fn drive_auto_turn_follow_ups(
+        &mut self,
+        outcome: TurnOutcome,
+        anchor: (bool, Option<PathBuf>, Option<String>),
+    ) -> Result<Vec<String>, AppLoopError> {
+        let (enabled, workspace, head_before) = anchor;
+        let mut lines = Vec::new();
+        let mut final_plan_lines = drive_follow_ups(
+            self,
+            outcome,
+            enabled,
+            workspace.as_deref(),
+            head_before,
+            &mut lines,
+        )
+        .await?;
+        lines.append(&mut final_plan_lines);
+        Ok(lines)
+    }
+
+    /// 往 transcript 追加若干行；空集合不发，保持零流量。
+    async fn emit_lines(&mut self, lines: Vec<String>) -> Result<(), AppLoopError> {
+        if lines.is_empty() {
+            return Ok(());
+        }
+        send_or_flush(
+            &self.out_tx,
+            Outbound::Output(lines.join("\n")),
+            &mut self.debug,
+            &self.stats,
+            self.run_rounds,
+        )
+        .await
     }
 
     /// 回合边界重扫技能目录：盘上技能变了才重建 agent（M1/M2/M3/M4/M4b/M5/M13）。
@@ -844,7 +895,6 @@ impl AppState {
             self.memory_store.as_ref(),
             &mut self.agent,
             &mut self.subagent,
-            &mut self.exec,
             &self.config.cwd,
             role.as_ref(),
             "技能目录重扫失败",
@@ -1187,21 +1237,24 @@ impl AppState {
             Err(line) => return RequestEffects::lines(vec![line]),
         };
         self.factory.set_sandbox_override(target);
-        if let Err(e) = rebuild_agent(
+        // `/sandbox` 是人敲的命令（P1 允许换档）⇒ 只有这里采用重建出的执行器；写根仍是启动期那份。
+        match rebuild_agent(
             &self.factory,
             &self.todo_store,
             self.memory_store.as_ref(),
             &mut self.agent,
             &mut self.subagent,
-            &mut self.exec,
             &self.config.cwd,
             role.as_ref(),
             "无法切换沙箱档位",
         )
         .await
         {
-            self.factory.set_sandbox_override(before);
-            return RequestEffects::lines(vec![format!("警告：{e}，保持当前沙箱不变")]);
+            Ok(built_exec) => self.exec = built_exec,
+            Err(e) => {
+                self.factory.set_sandbox_override(before);
+                return RequestEffects::lines(vec![format!("警告：{e}，保持当前沙箱不变")]);
+            }
         }
         RequestEffects::lines(vec![sandbox_line(&self.exec)])
     }
@@ -1239,7 +1292,6 @@ impl AppState {
             &mut self.agent,
             &mut self.config,
             &mut self.subagent,
-            &mut self.exec,
             &target,
             role.as_ref(),
         )
@@ -1337,7 +1389,6 @@ impl AppState {
             &mut self.agent,
             &mut self.config,
             &mut self.subagent,
-            &mut self.exec,
             &self.worktree,
             &self.default_workspace,
             name,
@@ -1647,7 +1698,6 @@ impl AppState {
             &mut self.agent,
             &mut self.config,
             &mut self.subagent,
-            &mut self.exec,
             &self.worktree,
             &self.default_workspace,
             r.workspace.as_deref(),
@@ -1715,7 +1765,7 @@ async fn follow_up_chain(
     loop {
         // 回合边界：追问链可能跑上百轮，排队的 `SetAgent` 在这里当场生效（否则要等整条链跑完）。
         lines.extend(st.drain_turn_edge_requests().await?);
-        let head_after = crate::post_turn::git_head(workspace);
+        let head_after = crate::post_turn::git_head_async(workspace.map(Path::to_path_buf)).await;
         let step = crate::turn_advance::advance(
             &st.todo_store,
             &mut advance_state,
@@ -1772,6 +1822,8 @@ async fn follow_up_chain(
             None
         };
         // 追问回合的占位输入，**与 `-p` / `--json` 共用同一份判据**（[`crate::todo_inject::follow_up_text`]）；不「先 append 一块、再另传一份占位输入」—— 那会让模型同时看到清单块与「git 历史变了」两句互相矛盾的话。
+        // 上一回合无可见产出 ⇒ 换话术：不点名它会以为上一回合正常收场了。
+        let empty_output = crate::turn_advance::was_empty(&last_outcome);
         let follow_up = Message {
             role: Role::Harness,
             content: vec![ContentBlock::Text {
@@ -1780,6 +1832,7 @@ async fn follow_up_chain(
                     &mut st.last_injected_rev,
                     st.wiring.session_messages(),
                     plan_prefix,
+                    empty_output,
                 ),
             }],
         };
@@ -1987,11 +2040,10 @@ async fn rebuild_agent(
     memory: Option<&Arc<ys_tools_memory::MemoryStore>>,
     agent: &mut Agent,
     subagent: &mut Option<crate::subagent::SubagentSetup>,
-    exec: &mut ys_tools_basic::Exec,
     target_path: &Path,
     role: Option<&crate::roles::RoleDef>,
     reason: &str,
-) -> Result<(), String> {
+) -> Result<ys_tools_basic::Exec, String> {
     let catalogue = factory.catalogue().snapshot();
     rebuild_agent_with_catalogue(
         factory,
@@ -1999,7 +2051,6 @@ async fn rebuild_agent(
         memory,
         agent,
         subagent,
-        exec,
         target_path,
         role,
         reason,
@@ -2009,6 +2060,7 @@ async fn rebuild_agent(
 }
 
 /// 显式目录快照版：M13 要求「先 build 成功再 swap」，故重扫把 `fresh` 传进来。
+/// 返回重建出的执行器 —— 只有人敲的 `/sandbox` 换档位才采用它，其它调用方一律丢弃（写根启动期定死）。
 #[allow(clippy::too_many_arguments)]
 async fn rebuild_agent_with_catalogue(
     factory: &crate::assembly::AgentFactory,
@@ -2016,12 +2068,11 @@ async fn rebuild_agent_with_catalogue(
     memory: Option<&Arc<ys_tools_memory::MemoryStore>>,
     agent: &mut Agent,
     subagent: &mut Option<crate::subagent::SubagentSetup>,
-    exec: &mut ys_tools_basic::Exec,
     target_path: &Path,
     role: Option<&crate::roles::RoleDef>,
     reason: &str,
     catalogue: &crate::skills::Catalogue,
-) -> Result<(), String> {
+) -> Result<ys_tools_basic::Exec, String> {
     let plugins = fold_plugins(factory, todo, memory, target_path)
         .await
         .map_err(|e| format!("插件折表失败（{e}）"))?;
@@ -2030,9 +2081,7 @@ async fn rebuild_agent_with_catalogue(
         .map_err(|e| format!("{reason}（{e}）"))?;
     *agent = built.agent;
     *subagent = Some(built.subagent);
-    // 沙箱写根绑 workspace ⇒ 换工作区后必须换成新装配期那份（否则 `! command` 沿用旧写根）。
-    *exec = built.exec;
-    Ok(())
+    Ok(built.exec)
 }
 
 /// `/cd` 与 `/resume` 的薄包装：重建成功后再写 `config.cwd`。
@@ -2044,7 +2093,6 @@ async fn install_agent(
     agent: &mut Agent,
     config: &mut Config,
     subagent: &mut Option<crate::subagent::SubagentSetup>,
-    exec: &mut ys_tools_basic::Exec,
     target_path: &Path,
     role: Option<&crate::roles::RoleDef>,
 ) -> Result<(), String> {
@@ -2054,7 +2102,6 @@ async fn install_agent(
         memory,
         agent,
         subagent,
-        exec,
         target_path,
         role,
         "无法切换到工作区",
@@ -2104,7 +2151,6 @@ async fn apply_resumed_workspace(
     agent: &mut Agent,
     config: &mut Config,
     subagent: &mut Option<crate::subagent::SubagentSetup>,
-    exec: &mut ys_tools_basic::Exec,
     handle: &WorktreeHandle,
     default_workspace: &Path,
     recorded: Option<&Path>,
@@ -2160,7 +2206,6 @@ async fn apply_resumed_workspace(
         agent,
         config,
         subagent,
-        exec,
         &target_path,
         role.as_ref(),
     )
@@ -2219,7 +2264,6 @@ fn apply_agent_switch(
     agent: &mut Agent,
     config: &mut Config,
     subagent: &mut Option<crate::subagent::SubagentSetup>,
-    exec: &mut ys_tools_basic::Exec,
     handle: &WorktreeHandle,
     default_workspace: &Path,
     name: Option<&str>,
@@ -2251,7 +2295,8 @@ fn apply_agent_switch(
         Ok(built) => {
             *agent = built.agent;
             *subagent = Some(built.subagent);
-            *exec = built.exec;
+            // 换角色不换写根（P1）⇒ 重建出的执行器丢弃（缓存命中，本就不会重造沙箱）。
+            let _ = built.exec;
             config.current_agent = target.as_ref().map(|d| d.name.clone());
             config.meta_agent = config.current_agent.clone();
             config.role_model = target.as_ref().and_then(|d| d.model.clone());
@@ -2984,6 +3029,10 @@ fn record_turn_end_debug(
             remaining,
             turn_cache(outcome),
         );
+        // 空产出单独记一条：`turn_end` 里只有轮数，分不清是模型只想不说还是端点退化。
+        if matches!(outcome, Ok(r) if r.stop_reason == StopReason::NoOutput) {
+            crate::record_empty_output(sink, ctx.debug_session_id, *ctx.turns, rounds);
+        }
         // 回合级读数行只落 debug（不进 transcript / stderr）。
         crate::record_run_reading(sink, ctx.debug_session_id, *ctx.turns, reading);
         // 回合末的后台命令计数**只进 debug 日志**：不进模型上下文、不进 transcript。
@@ -5807,6 +5856,7 @@ mod tests {
                 })
             },
             Arc::new(roles),
+            32,
         );
         factory.with_skill_roots_override(|cwd| vec![cwd.join(".yushan").join("skills")])
     }
@@ -6066,6 +6116,123 @@ mod tests {
             events_of(&resumed).iter().any(|e| matches!(e.event, AgentEvent::DeferredResult { .. })),
             "子结果须经 DeferredResult 进上下文"
         );
+    }
+
+    /// 自动回合用例的模型桩：派发一个慢子 agent、子 agent 返回时写下一条未完成项、追问回合再把它做完。
+    struct AutoFollowInner {
+        store: Arc<OnceLock<Arc<ys_tools_todo::TodoStore>>>,
+        parent_calls: AtomicU32,
+        requests: Mutex<Vec<ModelRequest>>,
+    }
+
+    struct AutoFollowModel(Arc<AutoFollowInner>);
+
+    impl AutoFollowModel {
+        /// 写清单：`Completed` ⇒ 清空（链路自然停）。
+        fn set_plan(&self, status: ys_tools_todo::TodoStatus) {
+            self.0
+                .store
+                .get()
+                .expect("用例必须在起回合前注入清单句柄")
+                .apply(vec![ys_tools_todo::TodoItem::new("收尾任务", status)])
+                .expect("写清单必然被接受");
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Model for AutoFollowModel {
+        fn model_id(&self) -> &str {
+            "auto-follow"
+        }
+
+        async fn complete(
+            &self,
+            request: ModelRequest,
+            _sink: &mut dyn ModelEventSink,
+        ) -> Result<ModelResponse, ModelError> {
+            if request.system.as_deref() == Some(AUTO_FOLLOW_CHILD_PROMPT) {
+                // 子 agent 慢于父回合：它返回时父回合已结束 ⇒ 走「自动起回合」那条路径。
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                self.set_plan(ys_tools_todo::TodoStatus::Pending);
+                return Ok(text_response("CHILD-AUTO-OUTPUT"));
+            }
+            self.0.requests.lock().unwrap().push(request);
+            let n = self.0.parent_calls.fetch_add(1, Ordering::Relaxed);
+            match n {
+                0 => Ok(dispatch_subagent_response()),
+                // 首回合收尾：此时清单还空 ⇒ 追问链停（NoPlan）。
+                1 => Ok(text_response("first turn done")),
+                // 子 agent 自动回合：清单有未完成项 ⇒ 必须继续追问（本用例的断言点）。
+                2 => Ok(text_response("auto turn done")),
+                // 追问回合把清单收尾，链路自然停。
+                _ => {
+                    self.set_plan(ys_tools_todo::TodoStatus::Completed);
+                    Ok(text_response("follow up done"))
+                }
+            }
+        }
+    }
+
+    const AUTO_FOLLOW_CHILD_PROMPT: &str = "你是子 agent";
+
+    /// 派发后台子 agent 的一轮响应。
+    fn dispatch_subagent_response() -> ModelResponse {
+        ModelResponse {
+            message: Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: ToolCallId("call-1".into()),
+                    name: "subagent_async".into(),
+                    arguments: serde_json::json!({
+                        "description": "慢活",
+                        "prompt": "干慢活",
+                    }),
+                }],
+            },
+            usage: Usage::default(),
+            finish_reason: FinishReason::ToolCalls,
+        }
+    }
+
+    /// 自动回合（子 agent 返回）结束时清单还有未完成项 ⇒ 追问链必须自己接上一轮，不等用户再开口。
+    /// 现场的 `✓ completed` 就是这一形态：回合正常收尾、清单还开着、链路却停了。
+    #[tokio::test]
+    async fn auto_turn_keeps_follow_up_while_plan_has_open_items() {
+        let inner = Arc::new(AutoFollowInner {
+            store: Arc::new(OnceLock::new()),
+            parent_calls: AtomicU32::new(0),
+            requests: Mutex::new(Vec::new()),
+        });
+        let h = spawn_with_async_subagent(
+            Box::new(AutoFollowModel(Arc::clone(&inner))),
+            AUTO_FOLLOW_CHILD_PROMPT,
+        )
+        .await;
+        assert!(
+            inner.store.set(Arc::clone(&h.todo)).is_ok(),
+            "此处只注入一次"
+        );
+        let mut h = h;
+        h.requests.send(prompt("hi")).await.unwrap();
+        let _msgs = collect_until_turn_end_view(&mut h).await;
+
+        // 直接看模型被叫了几次：自动回合之后必须还有一次追问回合。
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while inner.parent_calls.load(Ordering::Relaxed) < 4 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "子 agent 自动回合后必须自己接一轮追问（清单还有未完成项）；实际只调了 {} 次模型",
+                inner.parent_calls.load(Ordering::Relaxed)
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let requests = inner.requests.lock().unwrap().clone();
+        assert!(
+            has_text(&requests[3], "未完成") || has_text(&requests[3], "<todo_list"),
+            "追问回合的输入必须把未完成清单摆出来：{:?}",
+            requests[3].messages.len()
+        );
+        shutdown(h).await;
     }
 
     /// **契约已变（ADR-0055）**：钉的是兼底保证「**结果一旦在表里，就不会丢**」（子 agent 是分离任务，回合结束不等于它死）—— 而不是第一版设想的「回合结束后完成」那条时序。
@@ -7235,7 +7402,11 @@ mod tests {
         serde_json::from_str(first).expect("首行应为 meta")
     }
 
+<<<<<<< HEAD
     /// 规范化后比较（`canonicalize` 失败就原样返回）；去掉 Windows 的 `\\?\` 逐字前缀（见 `docs/design-final/windows.md` §3.1）。
+=======
+    /// 规范化后比较（`canonicalize` 失败就原样返回）；去掉 Windows 的 `\\?\` 逐字前缀。
+>>>>>>> upstream/master
     fn fs_canonical(path: &Path) -> PathBuf {
         let p = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         crate::worktree::strip_verbatim(p)

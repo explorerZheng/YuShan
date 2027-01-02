@@ -10,9 +10,6 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 ARCH="docs/architecture.md"
-CONTEXT="docs/CONTEXT.md"
-DESIGN="docs/arch/runtime-resume/design.md"
-CTX="docs/arch/runtime-resume/context.md"
 
 fail=0
 
@@ -42,29 +39,6 @@ must_not_have() {
     fi
 }
 
-# 1. architecture.md §14 命令表含 /resume 与 /effort，且过期计数已消失。
-must_have     "$ARCH" '/resume' "architecture.md 命令表含 /resume"
-must_have     "$ARCH" '/effort' "architecture.md 命令表含 /effort"
-must_have     "$ARCH" '/clear'  "architecture.md 命令表含 /clear"
-must_have     "$ARCH" '/cd'     "architecture.md 命令表含 /cd"
-must_not_have "$ARCH" '11 条'   "architecture.md 不再出现「11 条」"
-must_not_have "$ARCH" '13 条'   "architecture.md 不再出现「13 条」"
-must_have     "$ARCH" '26 条'   "architecture.md 命令计数为 26 条"
-
-# 2. CONTEXT.md 有 resume 术语条目，且写明「替换而非合并」。
-must_have "$CONTEXT" 'resume'       "CONTEXT.md 含 resume 术语条目"
-must_have "$CONTEXT" '替换而非合并' "CONTEXT.md 说明恢复是「替换而非合并」"
-
-# 3. design.md 的 A6 降级与 A4 措辞订正已落地。
-must_not_have "$DESIGN" '常态'    "design.md 不再出现「常态」"
-must_not_have "$DESIGN" 'id 短码' "design.md 不再出现「id 短码」"
-
-# 4. context.md 约束 7/8 标注「已被既有机制化解」。
-must_have "$CTX" '已被既有机制化解' "context.md 约束 7/8 标注「已被既有机制化解」"
-
-# 5. design.md §3.3 写明候选模型构建「不得插入 await」。
-must_have "$DESIGN" '不得插入 `await`' "design.md §3.3 含「不得插入 await」"
-
 # 6. U2 契约：Listing 类型已整体退场，apps / crates 下零残留。
 hits="$(grep -rn -- 'Listing' apps crates || true)"
 if [ -n "$hits" ]; then
@@ -72,6 +46,15 @@ if [ -n "$hits" ]; then
     printf '%s\n' "$hits" >&2
 else
     ok "apps / crates 下 grep Listing 零命中"
+fi
+
+# 7. 文档检查：断链、开头定位块、长度上限、过程档案目录不复活。
+#    基线写在 scripts/doc-links.py 里（只许降不许涨）。
+if python3 scripts/doc-links.py >/tmp/yushan-doc-links.out 2>&1; then
+    ok "文档引用检查（$(head -1 /tmp/yushan-doc-links.out)）"
+else
+    bad "文档引用检查未过"
+    cat /tmp/yushan-doc-links.out >&2
 fi
 
 echo

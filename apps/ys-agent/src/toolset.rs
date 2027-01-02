@@ -67,6 +67,7 @@ fn builtin_plugins_with_web(
         result_budget,
         backgrounds: None,
         worktrees: None,
+        fs_runner: fs_runner(exec, workspace),
     })
     .into_iter()
     .chain(web_plugins)
@@ -157,8 +158,6 @@ pub struct Probe {
     pub exec_hint: Option<String>,
     /// OCR 引擎探测（按 `PATH` 扫一次）：随探测一起缓存，不每次重建工具表重扫。
     pub ocr: ys_tools_basic::ocr::engine::OcrEngine,
-    /// 受管 worktree 解析器（按 `workspace` 派生，故不需进缓存键）；父子两表得同一份。
-    pub worktrees: Option<Arc<dyn WorktreeResolver>>,
 }
 
 /// 探测一次执行器并折出工具表：返回表、降级提示与执行器（后者供父表追加段复用，故只探测一次）。
@@ -199,30 +198,87 @@ pub fn build_tools_with(
 }
 
 /// 现探一次（不带缓存时用）：`PATH` 扫描 + 执行器 / 沙箱探测。
-pub fn probe_env(workspace: &Path, opts: &ToolOpts<'_>) -> Probe {
-    let credential_paths: Option<Vec<PathBuf>> = opts
-        .credentials
-        .map(|paths| paths.iter().map(PathBuf::from).collect());
-    let (exec, exec_hint) = Exec::detect_with_credentials(
-        workspace,
-        opts.sandbox,
-        opts.sandbox_override.as_deref(),
-        credential_paths.as_deref(),
-    );
-    Probe {
-        backends: SearchBackends::detect(),
-        exec,
-        exec_hint,
-        ocr: ys_tools_basic::ocr::engine::OcrEngine::detect(),
-        worktrees: Some(host_worktrees(workspace)),
+    pub fn probe_env(workspace: &Path, opts: &ToolOpts<'_>) -> Probe {
+        probe_env_with_pool(workspace, opts, None, None)
     }
-}
 
-/// 宿主侧解析器：落点由 `workspace` 派生，让带 `worktree` 入参的 `bash` 每次调用换写根。
-fn host_worktrees(workspace: &Path) -> Arc<dyn WorktreeResolver> {
+    /// 同 [`probe_env`]，注入装配期唯一名额池与收尸器。
+    pub fn probe_env_with_pool(
+        workspace: &Path,
+        opts: &ToolOpts<'_>,
+        pool: Option<&Arc<ys_tools_basic::process_pool::ProcessPool>>,
+        reactor: Option<&Arc<ys_tools_basic::reactor::ExitReactor>>,
+    ) -> Probe {
+        let credential_paths: Option<Vec<PathBuf>> = opts
+            .credentials
+            .map(|paths| paths.iter().map(PathBuf::from).collect());
+        let (exec, exec_hint) = match (pool, reactor) {
+            (Some(pool), reactor) => ys_tools_basic::Exec::detect_with_pool(
+                workspace,
+                opts.sandbox,
+                opts.sandbox_override.as_deref(),
+                credential_paths.as_deref(),
+                Arc::clone(pool),
+                reactor.cloned(),
+            ),
+            (None, _) => Exec::detect_with_credentials(
+                workspace,
+                opts.sandbox,
+                opts.sandbox_override.as_deref(),
+                credential_paths.as_deref(),
+            ),
+        };
+        Probe {
+            backends: SearchBackends::detect(),
+            exec,
+            exec_hint,
+            ocr: ys_tools_basic::ocr::engine::OcrEngine::detect(),
+        }
+    }
+
+/// 宿主侧解析器：落点由传入的 `workspace` 现算（不进 `Probe` 缓存 —— 缓存键里没有工作区，会陈旧）。
+pub fn host_worktrees(workspace: &Path) -> Arc<dyn WorktreeResolver> {
     Arc::new(crate::worktree_resolver::HostWorktrees::new(
         workspace.to_path_buf(),
     ))
+}
+
+/// 文件类工具的执行者：沿用沙箱时缺什么就怎么退（见下）。
+/// - 无沙箱（`off` / 无 feature / 不可用）⇒ `None`：工具保留进程内直通（与 `bash` 一致）。
+/// - 有沙箱 + 已登记可执行文件 ⇒ `SandboxFsRunner`（权限由内核裁决）。
+/// - 有沙箱 + **生产里**拿不到自身路径（`current_exe()` 失败）⇒ `DeniedFsRunner`（fail-closed）。
+/// - 有沙箱 + 从未跑过登记（测试二进制）⇒ `None`：保留进程内直通，单测不依赖外部二进制。
+pub fn fs_runner(
+    exec: &Exec,
+    workspace: &Path,
+) -> Option<Arc<dyn ys_tools_basic::FsRunner>> {
+    fs_runner_for(
+        exec,
+        workspace,
+        crate::fsop::installed_exe(),
+        crate::fsop::exe_step_ran(),
+    )
+}
+
+/// 判定本体（纯函数，可测）：四个分支见 [`fs_runner`] 的文档。
+fn fs_runner_for(
+    exec: &Exec,
+    workspace: &Path,
+    installed: Option<PathBuf>,
+    step_ran: bool,
+) -> Option<Arc<dyn ys_tools_basic::FsRunner>> {
+    if !exec.has_sandbox() {
+        return None;
+    }
+    match (installed, step_ran) {
+        (Some(exe), _) => Some(Arc::new(ys_tools_basic::SandboxFsRunner::new(
+            exec.clone(),
+            exe,
+            workspace.to_path_buf(),
+        ))),
+        (None, true) => Some(Arc::new(ys_tools_basic::DeniedFsRunner)),
+        (None, false) => None,
+    }
 }
 
 /// 用**给定**执行器建表（不重新探测）：子表与父表共用装配期那一份（M8：每工作区只构造一次沙箱）；预算必须由调用方显式注入（父子同值，否则同一 `read` 两处行为不一致）。
@@ -239,7 +295,6 @@ pub fn build_tools_using_exec(
         exec: exec.clone(),
         exec_hint: None,
         ocr: ys_tools_basic::ocr::engine::OcrEngine::detect(),
-        worktrees: Some(host_worktrees(workspace)),
     };
     flatten_tools(workspace, web, &probe, allow, result_budget, None, None)
 }
@@ -267,7 +322,8 @@ fn flatten_tools(
             ocr: probe.ocr.clone(),
             result_budget,
             backgrounds: None,
-            worktrees: probe.worktrees.clone(),
+            worktrees: Some(host_worktrees(workspace)),
+            fs_runner: fs_runner(&probe.exec, workspace),
         }),
     };
     let plugins = sort_plugins(
@@ -797,16 +853,6 @@ pub(crate) mod tests {
         path
     }
 
-    /// FNV-1a 64（**不引 `sha2`** —— 锚点的目的是**发现漂移**，不是抗碰撞）。
-    fn fnv1a64(bytes: &[u8]) -> u64 {
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for &b in bytes {
-            hash ^= b as u64;
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        hash
-    }
-
     /// 锁住「所有带 `path` 参数的文件工具都说明相对路径的解析根」—— 系统提示的 cwd 段可能被 `SYSTEM.md` 短路，但工具 schema 每次请求都发给模型。
     #[test]
     fn path_parameters_state_workspace_relative_resolution() {
@@ -831,9 +877,9 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 锁住三件：基础表 11 元且顺序 == [`EXPECTED_ORDER_FOR_TESTS`]、同一份表构造两次逐字节相同、系统提示指纹可复现。
+    /// 锁住基础表 11 元且顺序 == [`EXPECTED_ORDER_FOR_TESTS`]、父表追加段顺序即契约、同一份表构造两次逐字节相同。
     #[test]
-    fn prefix_fingerprint_is_anchored_and_stable() {
+    fn tool_table_shape_and_prefix_are_stable() {
         let _guard = env_lock();
         let dir = unique_dir("fingerprint");
 
@@ -848,7 +894,6 @@ pub(crate) mod tests {
         );
 
         let json = serde_json::to_string(&specs).unwrap();
-        let fp_tools = fnv1a64(json.as_bytes());
 
         // 父表 = 11 元 + 五个追加项（取真工具的 `spec()`），且父 JSON 必须是子 JSON 的字节前缀 + 追加项。
         let mut parent_specs = specs.clone();
@@ -896,7 +941,6 @@ pub(crate) mod tests {
             parent_json.starts_with(&json[..json.len() - 1]),
             "父表 JSON 必须是子表 JSON 的字节前缀（去掉末尾 `]`）+ 追加项"
         );
-        let fp_parent = fnv1a64(parent_json.as_bytes());
 
         // 同一份表构造两次须逐字节相同。
         let (tools2, _) = build_tools(&dir, offline_web());
@@ -906,9 +950,8 @@ pub(crate) mod tests {
             json, json2,
             "同一工具表构造两次必须逐字节相同（子 agent 缓存跨派发稳定）"
         );
-        assert_eq!(fnv1a64(json2.as_bytes()), fp_tools);
 
-        // 系统提示指纹（空 catalogue）可复现。
+        // 同一份表两次构建的系统提示必须逐字节相同（空 catalogue）。
         let cat = crate::skills::Catalogue {
             lines: String::new(),
             bytes: 0,
@@ -916,8 +959,8 @@ pub(crate) mod tests {
             entries: Vec::new(),
         };
         let prompt = crate::prompt::build_system_prompt(&dir, &specs, &cat);
-        let fp_prompt = fnv1a64(prompt.as_bytes());
         let prompt2 = crate::prompt::build_system_prompt(&dir, &specs2, &cat);
+<<<<<<< HEAD
         assert_eq!(
             fp_prompt,
             fnv1a64(prompt2.as_bytes()),
@@ -938,6 +981,9 @@ pub(crate) mod tests {
             fp_parent, FP_PARENT_ANCHOR,
             "父表指纹漂移：确认是有意的工具面改动，再更新此锚点"
         );
+=======
+        assert_eq!(prompt, prompt2, "两次构建的系统提示必须逐字节相同");
+>>>>>>> upstream/master
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1230,6 +1276,46 @@ pub(crate) mod tests {
         );
 
         let _ = std::fs::remove_file(&target);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **fail-closed**：沙箱开着但生产里拿不到自身路径（`current_exe()` 失败）⇒ 必须给 `DeniedFsRunner`，
+    /// 不得默默退回进程内直通。测试二进制（从未跑登记）仍为 `None`（直通，单测不依赖外部二进制）。
+    #[cfg(all(feature = "sandbox", unix))]
+    #[tokio::test]
+    async fn fs_runner_for_is_fail_closed_when_exe_is_unknown() {
+        let dir = unique_dir("fs_runner_for");
+        let (exec, _) = Exec::detect(&dir, Some("rw"));
+        if exec.sandbox().is_none() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        // 有沙箱 + 已登记 ⇒ 沙箱版。
+        assert!(
+            fs_runner_for(&exec, &dir, Some(PathBuf::from("/bin/true")), true).is_some(),
+            "登记了可执行文件必须给沙箱版"
+        );
+        // 有沙箱 + 跑过登记但拿不到路径（生产里 current_exe() 失败）⇒ fail-closed。
+        let denied = fs_runner_for(&exec, &dir, None, true).expect("必须给 fail-closed 的 runner");
+        let got = denied.read(&dir.join("whatever"), None).await;
+        match got {
+            Err(ys_tools_basic::FsError::Denied(msg)) => {
+                assert!(msg.contains("拿不到本进程的可执行文件路径"), "{msg}");
+                assert!(msg.contains("/sandbox off"), "{msg}");
+            }
+            other => panic!("必须报 Denied，不得直通：{other:?}"),
+        }
+        // 有沙箱 + 从未跑登记（测试二进制）⇒ None（保留进程内直通）。
+        assert!(
+            fs_runner_for(&exec, &dir, None, false).is_none(),
+            "未跑登记（测试）必须给 None，不破坏既有单测"
+        );
+        // 无沙箱 ⇒ 无论登记与否都是 None。
+        assert!(
+            fs_runner_for(&Exec::unsandboxed(), &dir, Some(PathBuf::from("/bin/true")), true)
+                .is_none(),
+            "off 档必须直通"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

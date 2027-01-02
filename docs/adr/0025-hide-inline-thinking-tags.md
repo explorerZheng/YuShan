@@ -13,7 +13,7 @@ accepted（2026-10-03）
 
 - **需求**（原话）：「coding-agent 不要展示思考的过程，只展示具体轮次结果或者操作内容」；
   后续澄清限定为「**`<think>` 之类包裹的**思考过程」。
-- **实测三类 provider 的通道不同**（见 [`../arch/hide-inline-thinking/context.md`](../arch/hide-inline-thinking/context.md)）：
+- **实测三类 provider 的通道不同**
   DeepSeek / 小米 MiMo 用**独立字段** `reasoning_content`（适配器已处理）；
   **MiniMax-M3 走 `delta.content` 内联多段 `<think>`** —— 这是本仓库内有真凭实据的一例
   （`tmp/skill-probe/`，真实 `ys-agent --json` + 真实凭证）。内联标签因此被当作正文。
@@ -34,12 +34,26 @@ accepted（2026-10-03）
 「正文 / 思考」后，思考改发 `ThinkingDelta`。**否决 TUI 展示层剥离**：那只清对话区，
 会话历史、`-p`、`--json` 仍带思考，其中「历史回喂」是隐性 token 成本。
 
-### 2. 标签表内置三对，默认开启，不做 per-provider 配置
+### 2. 标签表内置三对；剥离按 provider 门控（2027-01-01 修订）
 
 `<think>` / `<thinking>` / `<reasoning>`（精确成对；三者互不为前缀，精确匹配无歧义）。
-恒开、不受 `has_reasoning_content` 门控：适配器要服务 `custom`/未知端点，per-provider 开关
-在未知端点上等于默认失效。**不收** DeepSeek 特殊 token（`｜…thinking…｜`）—— 官方 API 用不到，
-等真在网关实测到再补。
+
+**修订（原条款是「恒开、不受 `has_reasoning_content` 门控」）**：剥离只对**没有独立思考通道**的
+provider 启用（`!compat.has_reasoning_content`）。理由有三：
+
+- 过滤器不区分布局——正文里字面出现的开标签会把其后内容判成思考（正文从界面与会话历史一起消失），
+  思考里字面出现的同标签闭标签会提前收束（余下思考漏成正文）。两向都会发生：本仓自己的会话
+  （`1798810058_068748829`）里模型反复引用这三个标签字面量，36 处命中，其中多轮真的被切碎。
+- 声明了 `reasoning_content` 的 provider 上，思考走独立字段 ⇒ `content` 就是正文，按字面标签做
+  控制开关只会误伤，不换回任何收益。
+- 同一个设计被参考实现（CodeWhale `reasoning_stream_style`）采用，本仓只是收回当年那条
+  「恒开」的判断。
+
+门控只影响**是否解释标签**，不关 `has_reasoning_content` 那条通道本身。`custom`/未知端点仍是
+`false` ⇒ 剥离照旧启用（原条款担心的「未知端点默认失效」没有发生）。状态机的已知边界有测试留档：
+`inline_thinking::tests::literal_tags_flip_state_known_limitation`。
+
+**不收** DeepSeek 特殊 token（`｜…thinking…｜`）—— 官方 API 用不到，等真在网关实测到再补。
 
 ### 3. 思考复用既有 Thinking 链路（默认隐藏，`/thinking on` 可回看）
 
@@ -93,7 +107,7 @@ accepted（2026-10-03）
 - **per-provider 开关 / 结构化 `ProviderCompat` 字段（gap-closure F11）**：本轮**不做**，
   但接口留好 —— 将来 `ReasoningStreamStyle{None, SeparateField, InlineTags(&[ThinkingTag])}`
   只需换 `const` 表的实参，组件零改动。
-- **误伤防护（转义 / 白名单）**：模型正文里讨论 `<think>` 字面量会被误剥。**接受**（简单优先）。
+- **误伤防护（转义 / 白名单）**：模型正文里讨论 `<think>` 字面量会被误剥。**接受**（简单优先）。 **修订（2027-01-01）**：改为按 provider 门控（见决策 2）——有 `reasoning_content` 的 provider 上不再解释标签，只有没有思考通道的端点保留这条取舍。
 
 ## Consequences
 
@@ -105,5 +119,3 @@ accepted（2026-10-03）
 - **新增文件** `adapters/model-openai-compatible/src/inline_thinking.rs`（~120 行 + 测试）；
   `draw.rs` 一行（D5）；`StreamAccumulator` 增一个字段与 `finish` 的 flush。
 - **`self.reasoning` 仍为只写不读**（既有遗留）；本设计不为它新增写入。
-- 方案对比矩阵与实施步骤：[`../arch/hide-inline-thinking/design.md`](../arch/hide-inline-thinking/design.md)；
-  需求上下文与实证：[`../arch/hide-inline-thinking/context.md`](../arch/hide-inline-thinking/context.md)。

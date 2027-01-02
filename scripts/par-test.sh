@@ -23,9 +23,13 @@
 #   ./scripts/par-test.sh --no-default-features  # 关掉 `sandbox` feature 构建（排除 ys-seabox，保它的 cli）
 #   ./scripts/par-test.sh --no-lint        # 跳过构建：函数长度 / 函数名 lint 与零 warning 门
 #
-# 测试前先跑两条 lint：函数长度（`scripts/lint-fn-length.py`，超过 100 代码行、
-# 排除空行与注释行）与函数名长度（`scripts/lint-fn-name.py`，非测试 fn 名 > 32 字符；
-# 测试函数豁免）—— 一律失败，免得超长函数 / 超长名在测试全绿时照样长起来。
+# 测试前先跑四条 lint：函数长度（`scripts/lint-fn-length.py`，超过 100 代码行、
+# 排除空行与注释行）、函数名长度（`scripts/lint-fn-name.py`，非测试 fn 名 > 32 字符；
+# 测试函数豁免）、注释块（`scripts/lint-comments.py`，连续注释块与裸 TODO 超基线）
+# —— 一律失败，免得超长函数 / 超长名在测试全绿时照样长起来。
+# 第三条是提示词文本 lint（`scripts/lint-prompt-text.py`）：硬违规总数不得高于
+# `--baseline 0`（硬违规清零），
+# 另带 `AGENTS.md` 15,360 字节尺寸门。
 #
 # 构建后还要求**零 warning**（`scripts/lint-warnings.py`）：复用 `--message-format=json`
 # 那份输出，不额外编译。有告警就会淹没新告警 —— 「反正一直有」比没有更难发现。
@@ -105,6 +109,24 @@ if [ "$DO_LINT" -eq 1 ]; then
     echo "par-test:   改名或折平参数表后重跑；只跑测试可加 --no-lint" >&2
     exit 1
   fi
+  if ! python3 scripts/lint-prompt-text.py --self-test >/dev/null; then
+    echo "par-test: ✗ 提示词文本 lint 自测失败（scripts/lint-prompt-text.py 自身坏了）" >&2
+    exit 1
+  fi
+  if ! python3 scripts/lint-prompt-text.py --baseline 0 --no-soft; then
+    echo "par-test: ✗ 提示词文本 lint 未通过（硬违规超过当前基线或 AGENTS.md 超尺寸，见上）" >&2
+    echo "par-test:   改文案后重跑并调低基线；只跑测试可加 --no-lint" >&2
+    exit 1
+  fi
+  if ! python3 scripts/lint-comments.py --self-test >/dev/null; then
+    echo "par-test: ✗ 注释块 lint 自测失败（scripts/lint-comments.py 自身坏了）" >&2
+    exit 1
+  fi
+  if ! python3 scripts/lint-comments.py --baseline 840; then
+    echo "par-test: ✗ 注释块 lint 未通过（连续注释块或裸 TODO 超过当前基线，见上）" >&2
+    echo "par-test:   拆短注释后重跑并调低基线；只跑测试可加 --no-lint" >&2
+    exit 1
+  fi
 fi
 
 # `par-test` 自己直接跑测试二进制（不经 `cargo test` 的 runner）⇒ 平台约定要在这里也钉一遍：
@@ -113,6 +135,13 @@ REPO=$(cd "$(dirname "$0")/.." && pwd)
 TEST_TMP="$REPO/tmp/tmpdir"
 OUTSIDE_TMP="$REPO/tmp/outside"
 mkdir -p "$TEST_TMP" "$OUTSIDE_TMP" || exit 1
+# 测试夹具不得落在仓库根；发现残留就报错，避免未跟踪目录污染工作区。
+strays=$(find "$REPO" -maxdepth 1 -type d \( -name 'yushan_rel_tmp*' -o -name 'yushan_rel_fetched*' -o -name 'yushan_rel_tmpdir*' \) -print)
+if [ -n "$strays" ]; then
+  echo "par-test: 仓库根存在相对路径测试夹具残留" >&2
+  echo "$strays" >&2
+  exit 1
+fi
 export TMPDIR="$TEST_TMP"
 export GIT_CEILING_DIRECTORIES="$REPO/tmp"
 

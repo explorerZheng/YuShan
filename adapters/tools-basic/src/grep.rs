@@ -68,11 +68,12 @@ impl Tool for GrepTool {
         // 描述里的上限必须由实现常量插值，否则模型会按错误预算规划取数。
         let description = format!(
             "在文件内容里搜索模式。返回匹配行及其文件路径与行号。\
-             有 ripgrep（rg）时遵从 .gitignore；POSIX 回退（grep -r）不遵从，\
-             而是跳过 .git/target/node_modules/dist/build/.venv。\
-             含 '/' 的 `glob`（如 'src/*.rs'）在有 rg 时能在任意深度匹配；\
-             POSIX 回退不接受这种 glob（在那里用 '*.rs' 这种 basename 形式）。\
-             最多返回 `limit` 处匹配（默认 100）；长行截到 500 字符，\
+             有 ripgrep（rg）时遵从 .gitignore。\
+             POSIX 回退（grep -r）不遵从。\
+             它跳过 .git、target、node_modules 与 .venv 等目录。\
+             含 '/' 的 `glob`（如 'src/*.rs'）在有 rg 时能在任意深度匹配。\
+             POSIX 回退不接受这种 glob，在那里用 '*.rs' 这种 basename 形式。\
+             最多返回 `limit` 处匹配（默认 100）。长行截到 500 字符。\
              输出上限 {} 行 / {} KiB。",
             ys_tool::MAX_LINES,
             GREP_MAX_RESULT_BYTES / 1024,
@@ -211,7 +212,10 @@ impl Tool for GrepTool {
         )
         .await?;
 
-        let entries = parse(&bounded.stdout, native.is_some(), &rel_root);
+        let mut entries = parse(&bounded.stdout, native.is_some(), &rel_root);
+        if native.is_none() {
+            exclude_managed_worktrees(&mut entries, &search_paths, &rel_root);
+        }
 
         Ok(attach_notice(
             self.build_result(&bounded, &entries, limit, context, context_clamped, label),
@@ -337,6 +341,32 @@ impl GrepTool {
     }
 }
 
+/// 降级 grep 的 `--exclude` 不认含 `/` 的路径模式 ⇒ 按搜索根前缀排掉受管树。
+fn exclude_managed_worktrees(
+    entries: &mut Vec<Entry>,
+    search_paths: &[std::path::PathBuf],
+    rel_root: &std::path::Path,
+) {
+    let normalize = |p: &std::path::Path| {
+        let root = p.to_string_lossy();
+        let root = root.trim_end_matches('/');
+        root.strip_suffix("/.").unwrap_or(root).to_string()
+    };
+    let excluded: Vec<String> = search_paths
+        .iter()
+        .map(|p| format!("{}/.yushan/worktree/", normalize(p)))
+        .collect();
+    let rel = normalize(rel_root);
+    entries.retain(|e| {
+        let full = if e.path.starts_with('/') {
+            e.path.clone()
+        } else {
+            format!("{rel}/{}", e.path)
+        };
+        !excluded.iter().any(|prefix| full.starts_with(prefix))
+    });
+}
+
 /// 参数：`rg --json --line-number --color=never --hidden --glob=!.git/ […] -- PATTERN PATH`；`--hidden` 与 `--glob=!.git/` 必须成对，且路径参数绝不省（非 tty 下 rg 会改读 stdin，挂到 deadline）。
 fn rg_argv(
     pattern: &str,
@@ -398,6 +428,8 @@ fn grep_argv(
     for dir in EXCLUDED_DIRS {
         argv.push(format!("--exclude-dir={dir}"));
     }
+    // 受管树落在仓内（`.yushan/worktree/`）：按 basename 排除 `worktree` 会误伤同名目录。
+    // GNU grep 的 `--exclude` 只按 basename 匹配，含 `/` 的模式不生效 ⇒ 在解析层按搜索根过滤。
     if let Some(g) = glob {
         argv.push(format!("--include={g}"));
     }
@@ -1560,6 +1592,57 @@ mod tests {
         assert!(
             ctx_lines <= MAX_CONTEXT,
             "后置 context 行数必须 ≤ {MAX_CONTEXT}，实际 {ctx_lines}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 降级路径精确排除受管树（`.yushan/worktree/`），且**不**误伤同名 `worktree` 目录。
+    #[tokio::test]
+    async fn test_grep_posix_excludes_managed_worktree_only() {
+        let dir = test_dir("grep_posix_worktree");
+        std::fs::create_dir_all(dir.join(".yushan/worktree/pr-3")).unwrap();
+        std::fs::create_dir_all(dir.join(".yushan/skills")).unwrap();
+        std::fs::create_dir_all(dir.join("worktree")).unwrap();
+        std::fs::write(dir.join(".yushan/worktree/pr-3/a.txt"), "NEEDLE\n").unwrap();
+        std::fs::write(dir.join(".yushan/skills/b.txt"), "NEEDLE\n").unwrap();
+        std::fs::write(dir.join("worktree/c.txt"), "NEEDLE\n").unwrap();
+
+        let result = call(&posix_tool(&dir), json!({ "pattern": "NEEDLE" })).await;
+
+        assert!(
+            !result.content.contains(".yushan/worktree/"),
+            "受管树必须被排除：{}",
+            brief(&result.content)
+        );
+        assert!(
+            result.content.contains(".yushan/skills/b.txt"),
+            "`.yushan/` 下非树目录不得被连坐：{}",
+            brief(&result.content)
+        );
+        assert!(
+            result.content.contains("worktree/c.txt"),
+            "同名 `worktree` 目录不得被误伤：{}",
+            brief(&result.content)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 搜索根本身落在受管树里（会话 cwd 就是个 worktree）时，不得把整棵树排掉。
+    #[tokio::test]
+    async fn test_grep_posix_root_inside_managed_worktree_still_searches() {
+        let dir = test_dir("grep_posix_root_in_tree");
+        let ws = dir.join(".yushan/worktree/pr-3");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(ws.join("src/x.txt"), "NEEDLE\n").unwrap();
+
+        let result = call(&posix_tool(&ws), json!({ "pattern": "NEEDLE" })).await;
+
+        assert!(
+            result.content.contains("src/x.txt"),
+            "搜索根在受管树内时仍得命中：{}",
+            brief(&result.content)
         );
 
         let _ = std::fs::remove_dir_all(&dir);

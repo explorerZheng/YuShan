@@ -1,3 +1,9 @@
+---
+doc: extension-points
+scope: 拿到「想让 agent 做 X」时先分桶的判断链：Event 消费者 / Tool / Follow-up / Compaction / Hook
+excludes: 具体功能怎么实现、已有扩展点清单（design.md §6）
+updated-by: 出现既不属于现有任何一桶、又不该进 Hook 的新需求类别时
+---
 # 扩展点归类指引
 
 > 用途：拿到一个「想让 agent 做 X」的需求时，**先判断它落在哪个桶**，再决定怎么实现。
@@ -53,7 +59,7 @@ Loop       按什么规则推进
 | 调其他进程发消息 | **Event**（系统发）/ **Tool**（模型发） | 看**谁决定** |
 | LSP 查询 | **Tool** | 长驻进程 → 更适合做成 **adapter crate** |
 | LSP 改完自动查诊断 | **工具内部** | 形似 hook，但 `EditTool` 是我们的 → 工具自己做 |
-| **写代码时提示项目约定**（如注释规范） | **工具内部**（`edit`/`write` 的 `spec().description`） | 紧随动作之前、且命中缓存。⚠️ **别做成「每轮注入」** —— 尾部内容永不命中缓存，比常驻贵 10×。见 [`arch/prompt-delivery/notes.md`](./arch/prompt-delivery/notes.md) |
+| **写代码时提示项目约定**（如注释规范） | **工具内部**（`edit`/`write` 的 `spec().description`） | 紧随动作之前、且命中缓存。⚠️ **别做成「每轮注入」** —— 尾部内容永不命中缓存，比常驻贵 10×。 |
 
 > **七个用例，零个需要 Hook 系统。**
 
@@ -72,4 +78,3 @@ Loop       按什么规则推进
 - `docs/CONTEXT.md` —— 术语定义（回合 / 轮 / 追问 / 压缩 / Event / Hook…）
 - `docs/design.md` §6 —— Hook / Event 边界规范（**有意推迟**，见其状态注）
 - [ADR-0014](./adr/0014-follow-up-without-hook-system.md) —— 为什么只做 follow-up
-- `docs/design-plans/completed/2026-09-15-follow-up.md` —— follow-up 的具体设计

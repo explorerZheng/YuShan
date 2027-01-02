@@ -2,8 +2,6 @@
 //!
 //! 整模块由 `mod.rs` 侧的 `#[cfg(target_os = "macos")]` 门控（本文件内**不再**写 `#![cfg]`）。
 //!
-//! 权威设计：`docs/arch/macos-seatbelt/design.md` §9（两道安全闸门）、§10（拒绝归因）；
-//! 执行计划：`docs/exec-plans/macos-seatbelt.md` Task 10。
 //!
 //! # 施加机制
 //!
@@ -154,7 +152,16 @@ impl SandboxImpl for MacSandbox {
     ///
     /// **`sandbox-exec` 缺失即 `bail!`**：绝不降级为「无沙箱直接执行」——
     /// 那正是本工具最该避免的失效模式（静默放开）。
-    fn spawn(&self, spec: &CommandSpec, stdio: StdioConfig) -> Result<SandboxChild> {
+    fn spawn(&self, spec: &CommandSpec, stdio: StdioConfig) -> anyhow::Result<SandboxChild> {
+        self.spawn_with_pid(spec, stdio, None)
+    }
+
+    fn spawn_with_pid(
+        &self,
+        spec: &CommandSpec,
+        stdio: StdioConfig,
+        on_pid: Option<&dyn Fn(u32) -> bool>,
+    ) -> Result<SandboxChild> {
         require_sandbox_exec()?;
 
         let mut cmd = sandbox_exec_command(&self.plan);
@@ -229,12 +236,20 @@ impl SandboxImpl for MacSandbox {
             });
         }
 
-        let child = cmd.spawn().with_context(|| {
-            format!(
-                "spawn: failed to start '{}' via {SANDBOX_EXEC}",
-                spec.program
-            )
-        })?;
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                return Err(anyhow::Error::new(e)
+                    .context(format!("spawn: failed to start '{}' via {SANDBOX_EXEC}", spec.program)));
+            }
+        };
+        if let Some(callback) = on_pid {
+            if !callback(child.id()) {
+                let _ = child.kill();
+                let _ = child.wait();
+                anyhow::bail!("spawn: failed to register pid for '{}'", spec.program);
+            }
+        }
 
         // `sandbox-exec` 原地 exec ⇒ 子进程 pid 就是 business 进程 pid，无映射表。
         let pgid = child.id() as i32;

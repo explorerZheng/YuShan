@@ -44,13 +44,15 @@ impl Tool for FindTool {
         ToolSpec::new(
             "find",
             "按 glob 模式搜文件。返回相对搜索目录的匹配路径。\
-             有 fd 时遵从 .gitignore；POSIX 回退（find）不遵从，而是跳过 \
-             .git/target/node_modules/dist/build/.venv。最多返回 `limit` 条（默认 1000），\
+             有 fd 时遵从 .gitignore。\
+             POSIX 回退（find）不遵从。\
+             它跳过 .git、target、node_modules 与 .venv 等目录。\
+             最多返回 `limit` 条（默认 1000）。\
              上限 2000 行 / 50KB。",
             json!({
                 "type": "object",
                 "properties": {
-                    "pattern": { "type": "string", "description": "匹配文件的 glob 模式，如 '*.ts'、'**/*.json' 或 'src/**/*.spec.ts'" },
+                    "pattern": { "type": "string", "description": "匹配文件的 glob 模式。例如 '*.ts'、'**/*.json' 或 'src/**/*.spec.ts'" },
                     "path": { "type": "string", "description": "要搜索的目录（默认是 workspace 根）。相对路径相对 workspace 根解析。" },
                     "limit": { "type": "number", "description": "最多返回多少条（默认 1000）" }
                 },
@@ -130,6 +132,10 @@ fn find_argv(pattern: &str, path: &Path) -> Vec<String> {
         argv.push("-name".into());
         argv.push((*dir).into());
     }
+    // 受管树在仓内：只按精确路径剪枝（`-name worktree` 会误伤同名目录）。
+    argv.push("-o".into());
+    argv.push("-path".into());
+    argv.push("*/.yushan/worktree".into());
     argv.push(")".into());
     argv.push("-prune".into());
     argv.push("-o".into());
@@ -672,6 +678,38 @@ mod tests {
         assert!(
             result.content.contains("搜索被中止"),
             "实际：{}",
+            brief(&result.content)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 降级 `find` 精确剪掉受管树（`.yushan/worktree`），同名 `worktree` 目录不受影响。
+    #[tokio::test]
+    async fn test_find_posix_excludes_managed_worktree_only() {
+        let dir = test_dir("find_posix_worktree");
+        std::fs::create_dir_all(dir.join(".yushan/worktree/pr-3")).unwrap();
+        std::fs::create_dir_all(dir.join(".yushan/skills")).unwrap();
+        std::fs::create_dir_all(dir.join("worktree")).unwrap();
+        std::fs::write(dir.join(".yushan/worktree/pr-3/a.rs"), "").unwrap();
+        std::fs::write(dir.join(".yushan/skills/b.rs"), "").unwrap();
+        std::fs::write(dir.join("worktree/c.rs"), "").unwrap();
+
+        let result = call(&posix_tool(&dir), json!({ "pattern": "*.rs" })).await;
+
+        assert!(
+            !result.content.contains(".yushan/worktree"),
+            "受管树必须被剪掉：{}",
+            brief(&result.content)
+        );
+        assert!(
+            result.content.contains(".yushan/skills/b.rs"),
+            "`.yushan/` 下非树目录不得连坐：{}",
+            brief(&result.content)
+        );
+        assert!(
+            result.content.contains("worktree/c.rs"),
+            "同名 `worktree` 目录不得误伤：{}",
             brief(&result.content)
         );
 
